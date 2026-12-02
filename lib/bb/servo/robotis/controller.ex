@@ -74,20 +74,48 @@ defmodule BB.Servo.Robotis.Controller do
 
   ## Safety
 
-  This controller implements the `BB.Controller` behaviour's `disarm/1` safety
-  callback. When the robot is disarmed or crashes, torque is disabled on all known
-  servo IDs using acknowledged per-servo writes, so `disarm/1` only reports `:ok`
-  once the bus has confirmed every servo is safe; any failed or undeliverable
-  write returns `{:error, reason}` and drives the robot into the `:error` state.
+  This controller is the bus's only safety registration: it implements the
+  `BB.Controller` behaviour's `disarm/1` callback, and the actuators, which share
+  its serial port, don't register at all. With the default `:disable_torque`
+  action, `disarm/1` turns torque off in two steps — a broadcast write, which
+  reaches every servo on the bus, registered or not, but which no servo answers;
+  then an acknowledged write to each registered servo. It reports `:ok` only once
+  every one of those has been acknowledged. A servo that doesn't answer doesn't
+  stop the others being asked.
 
-  The handler is registered once, at init, and asks this process for its servo
-  list when it runs. Actuators register with the controller as they start, so a
-  list captured at registration time would be a prefix of the real one, and a
-  disarm landing during startup or a topology restart would write to that prefix
-  and still report success. A disarm that can't reach the controller, or reaches
-  one with no servos registered yet, is an error rather than an empty success:
-  both mean "I don't know what I'm responsible for", which the safety controller
-  needs to hear so the robot stays in `:error`.
+  It works whether or not this process is alive, which matters because
+  `BB.Safety` runs it after crashes and topology failures too:
+
+  - If the controller answers, it does the writes over the connection it already
+    holds. Its answer is final, success or failure: a controller that can answer
+    holds the port, so there is no second route to try.
+  - If it doesn't answer within two seconds — it has died, the robot's registry
+    has gone with it, or it is stuck — `disarm/1` opens the port itself from the
+    registered options, does the same writes, and closes it. A controller that
+    has only just died may not have let go of the port yet, so opening it is
+    retried for a quarter of a second.
+
+  Everything that second route needs is registered with `BB.Safety`: the port,
+  baud rate and control table, and the servo IDs. The controller registers again
+  each time an actuator registers a servo, so the list is never a prefix of the
+  real one. A freshly restarted controller registers an empty list until its
+  actuators come back.
+
+  Any of these is `{:error, reason}`, and leaves the robot in `:error`:
+
+  - a servo that didn't acknowledge — `BB.Error.Safety.DisarmFailed` listing a
+    `BB.Error.Hardware.BusError` for each;
+  - no servos registered — `DisarmFailed` with `reason: :no_servos_registered`,
+    after the broadcast has gone out anyway: it means "I don't know what I'm
+    responsible for";
+  - a port that wouldn't open — `BB.Error.Hardware.Disconnected`. A stuck
+    controller still holding it ends up here, because `Circuits.UART` locks the
+    port, so the two can never write over each other;
+  - no result within two and a half seconds — `BB.Error.Hardware.Timeout`.
+
+  Both waits together fit inside `BB.Safety`'s default of five seconds per
+  callback. Give `BB.Safety.disarm/2` a shorter `:timeout` and the second route
+  may be cut off.
   """
   use BB.Controller,
     options_schema: [
@@ -127,7 +155,11 @@ defmodule BB.Servo.Robotis.Controller do
   require Logger
 
   alias BB.Diagnostic
+  alias BB.Error.Hardware.BusError
+  alias BB.Error.Hardware.Disconnected
+  alias BB.Error.Hardware.Timeout
   alias BB.Error.Protocol.Robotis.HardwareAlert
+  alias BB.Error.Safety.DisarmFailed
   alias BB.Message
   alias BB.Message.Sensor.JointState
   alias BB.Servo.Robotis.Message.ServoStatus
@@ -151,7 +183,15 @@ defmodule BB.Servo.Robotis.Controller do
   @voltage_low_threshold 10.0
   @voltage_high_threshold 14.0
 
-  @disarm_servo_list_timeout_ms 1_000
+  @broadcast_id 0xFE
+
+  # Together these stay inside `BB.Safety`'s default five seconds per disarm
+  # callback, so a controller that doesn't answer still leaves time to reach the
+  # servos over a connection of `disarm/1`'s own.
+  @controller_disarm_timeout_ms 2_000
+  @own_connection_timeout_ms 2_500
+  @open_retry_window_ms 250
+  @open_retry_interval_ms 10
 
   @doc false
   @spec validate_control_table(term()) :: {:ok, module()} | {:error, String.t()}
@@ -181,10 +221,9 @@ defmodule BB.Servo.Robotis.Controller do
   @doc """
   Handle disarm based on the configured `disarm_action`.
 
-  Called by `BB.Safety.Controller` when the robot is disarmed or crashes.
-  By default, disables torque on every servo the controller currently knows
-  about, read from the controller as the callback runs rather than captured when
-  the handler registered.
+  Called by `BB.Safety.Controller` when the robot is disarmed or crashes. By
+  default, disables torque on every servo on the bus — through the controller if
+  it answers, and over a connection of its own if it doesn't. See "Safety" above.
   """
   @impl BB.Controller
   def disarm(opts) do
@@ -195,38 +234,142 @@ defmodule BB.Servo.Robotis.Controller do
   defp do_disarm(:hold, _opts), do: :ok
 
   defp do_disarm(:disable_torque, opts) do
-    robotis = Keyword.fetch!(opts, :robotis)
+    case call_controller(opts) do
+      {:answered, result} ->
+        result
 
-    try do
-      with {:ok, servo_ids} <- live_servo_ids(opts) do
-        disable_torque(robotis, servo_ids)
-      end
-    catch
-      :exit, reason -> {:error, {:exit, reason}}
+      {:unreachable, reason} ->
+        Logger.warning(
+          "Robotis controller #{inspect(Keyword.fetch!(opts, :name))} is unreachable " <>
+            "(#{inspect(reason)}) - disabling torque over a connection of its own to " <>
+            Keyword.fetch!(opts, :port)
+        )
+
+        disable_torque_over_own_connection(opts)
     end
   end
 
-  # `BB.Safety.Controller` runs disarm callbacks in a task of their own with a
-  # timeout, so calling back into the controller is safe — but it has to leave
-  # enough of that budget for the bus writes that follow.
-  defp live_servo_ids(opts) do
+  # An answer is final, whatever it says: a controller that can answer holds the
+  # port, and the port's lock would refuse a second connection anyway.
+  defp call_controller(opts) do
     robot = Keyword.fetch!(opts, :robot)
     name = Keyword.fetch!(opts, :name)
 
-    case BB.Process.call(robot, name, :list_servos, @disarm_servo_list_timeout_ms) do
-      {:ok, []} -> {:error, :no_servos_registered}
-      {:ok, servo_ids} -> {:ok, servo_ids}
-      other -> {:error, {:servo_list_unavailable, other}}
+    {:answered, BB.Process.call(robot, name, :disable_all_torque, @controller_disarm_timeout_ms)}
+  rescue
+    # The robot's registry stops with its root supervisor, and naming a process
+    # through a registry that has gone raises rather than exits.
+    error in ArgumentError -> {:unreachable, error}
+  catch
+    :exit, reason -> {:unreachable, reason}
+  end
+
+  # `Robotis.start_link/1` links the bus process to whoever opens it, and its
+  # `init/1` crashes on a port that won't open, so the bus is opened from a
+  # process that traps exits, which the caller monitors rather than links to.
+  # Killing it on timeout takes the bus process, and the port with it. It carries
+  # `$callers` as a `Task` would, so it traces back to the caller.
+  defp disable_torque_over_own_connection(opts) do
+    port = Keyword.fetch!(opts, :port)
+    caller = self()
+    result_ref = make_ref()
+    callers = [caller | Process.get(:"$callers", [])]
+
+    {helper, monitor_ref} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+        Process.flag(:trap_exit, true)
+        send(caller, {result_ref, open_bus_and_disable_torque(opts)})
+      end)
+
+    receive do
+      {^result_ref, result} ->
+        Process.demonitor(monitor_ref, [:flush])
+        result
+
+      {:DOWN, ^monitor_ref, :process, ^helper, reason} ->
+        {:error,
+         %BusError{bus: port, address: nil, operation: :disable_torque, reason: {:exit, reason}}}
+    after
+      @own_connection_timeout_ms ->
+        Process.exit(helper, :kill)
+        Process.demonitor(monitor_ref, [:flush])
+
+        {:error,
+         %Timeout{
+           device: port,
+           operation: :disable_torque,
+           timeout_ms: @own_connection_timeout_ms
+         }}
     end
   end
 
-  defp disable_torque(robotis, servo_ids) do
-    Enum.reduce_while(servo_ids, :ok, fn id, :ok ->
+  defp open_bus_and_disable_torque(opts) do
+    deadline = System.monotonic_time(:millisecond) + @open_retry_window_ms
+
+    with {:ok, robotis} <- open_bus(opts, deadline) do
+      result =
+        disable_torque(
+          robotis,
+          Keyword.fetch!(opts, :servo_ids),
+          Keyword.fetch!(opts, :port),
+          Keyword.fetch!(opts, :path)
+        )
+
+      # `:normal` would leave the UART process the bus links to running, and
+      # holding the port's lock.
+      GenServer.stop(robotis, :shutdown)
+      result
+    end
+  end
+
+  # A controller that has just died may not have let go of the port yet:
+  # `Circuits.UART` locks it, and the lock goes with an OS process that exits a
+  # moment after the BEAM process that owned it.
+  defp open_bus(opts, deadline) do
+    case start_robotis(opts) do
+      {:ok, robotis} ->
+        {:ok, robotis}
+
+      {:error, reason} ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(@open_retry_interval_ms)
+          open_bus(opts, deadline)
+        else
+          {:error, %Disconnected{device: Keyword.fetch!(opts, :port), reason: reason}}
+        end
+    end
+  end
+
+  # The broadcast reaches servos nothing has registered — one the parameter
+  # bridge has energised, say — but nothing answers a broadcast, so only the
+  # acknowledged writes that follow can confirm anything. One servo failing to
+  # answer doesn't stop the rest being asked.
+  defp disable_torque(robotis, servo_ids, port, path) do
+    Robotis.write(robotis, @broadcast_id, :torque_enable, false, false)
+
+    servo_ids
+    |> Enum.flat_map(fn id ->
       case Robotis.write(robotis, id, :torque_enable, false, true) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, {:servo, id, :torque_enable, reason}}}
+        :ok ->
+          []
+
+        {:error, reason} ->
+          [%BusError{bus: port, address: id, operation: :disable_torque, reason: reason}]
       end
     end)
+    |> torque_disable_result(servo_ids, path)
+  end
+
+  defp torque_disable_result(_failures, [], path) do
+    {:error, %DisarmFailed{component_path: path, reason: :no_servos_registered, failures: []}}
+  end
+
+  defp torque_disable_result([], _servo_ids, _path), do: :ok
+
+  defp torque_disable_result(failures, _servo_ids, path) do
+    {:error,
+     %DisarmFailed{component_path: path, reason: :torque_disable_unconfirmed, failures: failures}}
   end
 
   @impl BB.Controller
@@ -251,6 +394,8 @@ defmodule BB.Servo.Robotis.Controller do
         state = %{
           bb: bb,
           robotis: robotis,
+          port: Keyword.fetch!(opts, :port),
+          baud_rate: Keyword.get(opts, :baud_rate, 1_000_000),
           control_table: control_table,
           name: List.last(bb.path),
           loop: BB.Loop.new(bb, clock: {:rate, 1000 / loop_interval_ms}),
@@ -263,16 +408,7 @@ defmodule BB.Servo.Robotis.Controller do
           last_status: %{}
         }
 
-        BB.Safety.register(__MODULE__,
-          robot: state.bb.robot,
-          path: state.bb.path,
-          opts: [
-            robotis: state.robotis,
-            robot: state.bb.robot,
-            name: state.name,
-            disarm_action: state.disarm_action
-          ]
-        )
+        register_with_safety(state)
 
         BB.subscribe(state.bb.robot, [:state_machine])
 
@@ -283,6 +419,26 @@ defmodule BB.Servo.Robotis.Controller do
       {:error, reason} ->
         {:stop, reason}
     end
+  end
+
+  # Everything `disarm/1` needs to reach the servos with this process gone.
+  # Registering again replaces the registration, so this runs each time a servo
+  # joins, keeping `servo_ids` whole.
+  defp register_with_safety(state) do
+    BB.Safety.register(__MODULE__,
+      robot: state.bb.robot,
+      path: state.bb.path,
+      opts: [
+        robot: state.bb.robot,
+        name: state.name,
+        path: state.bb.path,
+        disarm_action: state.disarm_action,
+        port: state.port,
+        baud_rate: state.baud_rate,
+        control_table: state.control_table,
+        servo_ids: state.servo_ids
+      ]
+    )
   end
 
   defp start_robotis(opts) do
@@ -317,8 +473,14 @@ defmodule BB.Servo.Robotis.Controller do
     })
 
     servo_ids = [servo_id | state.servo_ids] |> Enum.sort() |> Enum.uniq()
+    state = %{state | servo_ids: servo_ids}
+    register_with_safety(state)
 
-    {:reply, {:ok, state.servo_table}, %{state | servo_ids: servo_ids}}
+    {:reply, {:ok, state.servo_table}, state}
+  end
+
+  def handle_call(:disable_all_torque, _from, state) do
+    {:reply, disable_torque(state.robotis, state.servo_ids, state.port, state.bb.path), state}
   end
 
   def handle_call({:read, servo_id, param}, _from, state) do
@@ -874,8 +1036,12 @@ defmodule BB.Servo.Robotis.Controller do
   def terminate(_reason, state) do
     BB.Loop.cancel(state.loop)
 
+    # Unlinked first, or its `:shutdown` would reach this process too. `:normal`
+    # would leave the UART process `Robotis` links to running, and holding the
+    # port's lock against this controller's replacement and `disarm/1` alike.
     if Process.alive?(state.robotis) do
-      GenServer.stop(state.robotis)
+      Process.unlink(state.robotis)
+      GenServer.stop(state.robotis, :shutdown)
     end
 
     :ok

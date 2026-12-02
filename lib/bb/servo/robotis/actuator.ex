@@ -194,7 +194,10 @@ defmodule BB.Servo.Robotis.Actuator do
   @doc """
   Safety disarm callback.
 
-  Returns :ok because torque management is handled by the controller.
+  Returns `:ok` without touching the bus, and is never registered with
+  `BB.Safety`. The servo shares its serial port with every other servo on the
+  bus, so the controller owns disarming all of them — including after it has
+  crashed. See the "Safety" section of `BB.Servo.Robotis.Controller`.
   """
   @impl BB.Actuator
   def disarm(_opts), do: :ok
