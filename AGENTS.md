@@ -146,7 +146,7 @@ The library uses BB's:
 - `BB.Actuator` behaviour for actuator lifecycle
 - `BB.Bridge` behaviour for parameter bridge
 - `BB.Message` for typed message payloads
-- `BB.Safety` API to register the controller and report hardware errors
+- `BB.Safety` API to register the controller and actuators, and report hardware errors
 - `BB.publish`/`BB.subscribe` for hierarchical PubSub by path
 - `BB.Process.call` to communicate with sibling processes via the robot registry
 - ETS for low-latency command passing from actuators to controller

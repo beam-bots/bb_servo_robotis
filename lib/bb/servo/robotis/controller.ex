@@ -74,9 +74,10 @@ defmodule BB.Servo.Robotis.Controller do
 
   ## Safety
 
-  This controller is the bus's only safety registration: it implements the
-  `BB.Controller` behaviour's `disarm/1` callback, and the actuators, which share
-  its serial port, don't register at all. With the default `:disable_torque`
+  This controller is what makes the bus safe: it implements the `BB.Controller`
+  behaviour's `disarm/1` callback. The actuators, which share its serial port,
+  register a `disarm/1` that does nothing, because `bb` won't arm a robot with
+  an unregistered one. With the default `:disable_torque`
   action, `disarm/1` turns torque off in two steps — a broadcast write, which
   reaches every servo on the bus, registered or not, but which no servo answers;
   then an acknowledged write to each registered servo. It reports `:ok` only once
