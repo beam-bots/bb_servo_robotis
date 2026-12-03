@@ -29,6 +29,7 @@ defmodule BB.Servo.Robotis.ActuatorTest do
     on_exit(fn -> Process.exit(controller, :kill) end)
 
     stub(BB.Process, :whereis, fn _robot, _name -> controller end)
+    stub(BB.Safety, :register, fn _module, _opts -> :ok end)
 
     %{controller: controller}
   end
@@ -170,6 +171,28 @@ defmodule BB.Servo.Robotis.ActuatorTest do
       assert state.motor_profile.motor_lower == -0.5
       assert state.motor_profile.motor_upper == 0.5
       assert state.motor_profile.motor_velocity_limit == 1.0
+    end
+
+    test "registers its disarm/1 with BB.Safety at its own path", %{servo_table: servo_table} do
+      stub_controller_success(servo_table)
+      test_pid = self()
+
+      expect(BB.Safety, :register, fn Actuator, registration ->
+        send(test_pid, {:registered, registration})
+        :ok
+      end)
+
+      opts = [
+        bb: default_bb_context(),
+        servo_id: 1,
+        controller: @controller_name,
+        motor_profile: motor_profile()
+      ]
+
+      assert {:ok, _state} = Actuator.init(opts)
+      assert_received {:registered, registration}
+      assert registration[:robot] == default_bb_context().robot
+      assert registration[:path] == default_bb_context().path
     end
 
     test "stores servo_id and controller name", %{servo_table: servo_table} do

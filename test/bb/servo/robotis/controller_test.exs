@@ -6,9 +6,13 @@ defmodule BB.Servo.Robotis.ControllerTest do
   use ExUnit.Case, async: true
   use Mimic
 
+  alias BB.Error.Hardware.BusError
+  alias BB.Error.Hardware.Disconnected
+  alias BB.Error.Safety.DisarmFailed
   alias BB.Servo.Robotis.Controller
 
   @controller_name :test_dynamixel
+  @port "/dev/ttyUSB0"
 
   defp default_bb_context do
     %{robot: TestRobot, path: [@controller_name], name: @controller_name}
@@ -29,20 +33,57 @@ defmodule BB.Servo.Robotis.ControllerTest do
   defp disarm_opts(overrides \\ []) do
     Keyword.merge(
       [
-        robotis: self(),
+        port: @port,
+        baud_rate: 57_600,
+        control_table: Robotis.ControlTable.XL330,
         robot: TestRobot,
         name: @controller_name,
-        disarm_action: :disable_torque
+        path: [@controller_name],
+        disarm_action: :disable_torque,
+        servo_ids: [1, 2, 3]
       ],
       overrides
     )
   end
 
-  defp stub_live_servo_ids(servo_ids) do
-    expect(BB.Process, :call, fn TestRobot, @controller_name, :list_servos, timeout ->
-      assert is_integer(timeout)
-      {:ok, servo_ids}
+  # Stands in for the `Robotis` process `disarm/1` opens: it has to answer
+  # `GenServer.stop/2`, which a bare `spawn` doesn't.
+  defp start_fake_bus do
+    {:ok, bus} = Agent.start(fn -> nil end)
+    bus
+  end
+
+  defp expect_bus_opened(bus) do
+    test_pid = self()
+
+    expect(Robotis, :start_link, fn opts ->
+      send(test_pid, {:bus_opened, opts})
+      {:ok, bus}
     end)
+  end
+
+  defp record_torque_writes(bus, failing_ids \\ []) do
+    test_pid = self()
+
+    stub(Robotis, :write, fn ^bus, id, :torque_enable, false, await? ->
+      send(test_pid, {:torque_off, id, await?})
+      if id in failing_ids, do: {:error, :no_response}, else: :ok
+    end)
+  end
+
+  defp assert_torque_disabled(servo_ids) do
+    assert_receive {:torque_off, 0xFE, false}
+
+    for id <- servo_ids do
+      assert_receive {:torque_off, ^id, true}
+    end
+  end
+
+  # A robot whose registry is running but has no controller in it — the state a
+  # topology failure leaves behind.
+  defp start_robot_without_controller(robot) do
+    start_supervised!({Registry, keys: :unique, name: BB.Process.registry_name(robot)})
+    robot
   end
 
   defp validate_options(opts) do
@@ -160,10 +201,39 @@ defmodule BB.Servo.Robotis.ControllerTest do
       assert safety_opts[:path] == [@controller_name]
 
       disarm_opts = Keyword.get(safety_opts, :opts)
-      assert disarm_opts[:robotis] == self()
       assert disarm_opts[:robot] == TestRobot
       assert disarm_opts[:name] == @controller_name
+      assert disarm_opts[:path] == [@controller_name]
       assert disarm_opts[:disarm_action] == :disable_torque
+      assert disarm_opts[:servo_ids] == []
+    end
+
+    test "registers everything disarm/1 needs to reopen the bus itself" do
+      stub(Robotis, :start_link, fn _opts -> {:ok, self()} end)
+      stub(BB, :subscribe, fn _robot, _path -> :ok end)
+
+      test_pid = self()
+
+      expect(BB.Safety, :register, fn _module, opts ->
+        send(test_pid, {:disarm_opts, opts[:opts]})
+        :ok
+      end)
+
+      {:ok, _state} =
+        Controller.init(
+          bb: default_bb_context(),
+          port: "/dev/ttyACM1",
+          baud_rate: 57_600,
+          control_table: Robotis.ControlTable.XL330
+        )
+
+      assert_receive {:disarm_opts, disarm_opts}
+      assert disarm_opts[:port] == "/dev/ttyACM1"
+      assert disarm_opts[:baud_rate] == 57_600
+      assert disarm_opts[:control_table] == Robotis.ControlTable.XL330
+
+      refute Keyword.has_key?(disarm_opts, :robotis),
+             "the Robotis process dies with the controller, so it is no use to disarm/1"
     end
 
     test "raises when port not provided" do
@@ -271,11 +341,67 @@ defmodule BB.Servo.Robotis.ControllerTest do
       assert torque_enabled == false
     end
 
-    test "register_servo does not re-register the safety handler", %{state: state} do
-      reject(&BB.Safety.register/2)
+    test "register_servo re-registers the safety handler with the servo list so far",
+         %{state: state} do
+      test_pid = self()
 
-      assert {:reply, {:ok, _table}, _state} =
-               Controller.handle_call({:register_servo, 1, [:joint1, :servo], 2}, self(), state)
+      stub(BB.Safety, :register, fn Controller, opts ->
+        send(test_pid, {:registered, opts[:path], opts[:opts][:servo_ids]})
+        :ok
+      end)
+
+      {:reply, {:ok, _table}, state} =
+        Controller.handle_call({:register_servo, 2, [:joint2, :servo], 2}, self(), state)
+
+      assert_receive {:registered, [@controller_name], [2]}
+
+      {:reply, {:ok, _table}, _state} =
+        Controller.handle_call({:register_servo, 1, [:joint1, :servo], 2}, self(), state)
+
+      assert_receive {:registered, [@controller_name], [1, 2]}
+    end
+
+    test "disable_all_torque broadcasts torque off, then confirms it with every servo",
+         %{state: state, robotis_pid: robotis_pid} do
+      {:reply, {:ok, _table}, state} =
+        Controller.handle_call({:register_servo, 1, [:joint1, :servo], 2}, self(), state)
+
+      {:reply, {:ok, _table}, state} =
+        Controller.handle_call({:register_servo, 2, [:joint2, :servo], 2}, self(), state)
+
+      record_torque_writes(robotis_pid)
+
+      assert {:reply, :ok, _state} = Controller.handle_call(:disable_all_torque, self(), state)
+
+      assert_torque_disabled([1, 2])
+    end
+
+    test "disable_all_torque reports a servo that doesn't acknowledge, after trying the rest",
+         %{state: state, robotis_pid: robotis_pid} do
+      state =
+        Enum.reduce([1, 2, 3], state, fn id, state ->
+          {:reply, {:ok, _table}, state} =
+            Controller.handle_call({:register_servo, id, [:joint, :servo], 2}, self(), state)
+
+          state
+        end)
+
+      record_torque_writes(robotis_pid, [2])
+
+      assert {:reply, {:error, %DisarmFailed{failures: [%BusError{address: 2}]}}, _state} =
+               Controller.handle_call(:disable_all_torque, self(), state)
+
+      assert_torque_disabled([1, 2, 3])
+    end
+
+    test "disable_all_torque broadcasts, but reports that no servos are registered",
+         %{state: state, robotis_pid: robotis_pid} do
+      record_torque_writes(robotis_pid)
+
+      assert {:reply, {:error, %DisarmFailed{reason: :no_servos_registered}}, _state} =
+               Controller.handle_call(:disable_all_torque, self(), state)
+
+      assert_receive {:torque_off, 0xFE, false}
     end
 
     test "list_servos returns registered servo IDs", %{state: state} do
@@ -507,66 +633,158 @@ defmodule BB.Servo.Robotis.ControllerTest do
     end
   end
 
-  describe "disarm/1" do
-    test "disables torque on every servo the controller currently knows" do
-      test_pid = self()
-      robotis_pid = spawn(fn -> :timer.sleep(:infinity) end)
-
-      stub_live_servo_ids([1, 2, 3])
-
-      expect(Robotis, :write, 3, fn ^robotis_pid, id, :torque_enable, false, true ->
-        send(test_pid, {:write, id})
+  describe "disarm/1 with the controller running" do
+    test "asks the controller to disable torque, and opens nothing itself" do
+      expect(BB.Process, :call, fn TestRobot, @controller_name, :disable_all_torque, timeout ->
+        assert is_integer(timeout)
         :ok
       end)
 
-      assert :ok = Controller.disarm(disarm_opts(robotis: robotis_pid))
+      reject(&Robotis.start_link/1)
 
-      assert_receive {:write, 1}
-      assert_receive {:write, 2}
-      assert_receive {:write, 3}
+      assert :ok = Controller.disarm(disarm_opts())
     end
 
-    test "returns an error when no servos are registered yet" do
-      stub_live_servo_ids([])
-      reject(&Robotis.write/5)
+    test "passes on the controller's failure, without opening the port it holds" do
+      failure = %DisarmFailed{component_path: [@controller_name], reason: :no_servos_registered}
 
-      assert {:error, :no_servos_registered} = Controller.disarm(disarm_opts())
+      expect(BB.Process, :call, fn TestRobot, @controller_name, :disable_all_torque, _timeout ->
+        {:error, failure}
+      end)
+
+      reject(&Robotis.start_link/1)
+
+      assert {:error, ^failure} = Controller.disarm(disarm_opts())
     end
 
-    test "returns an error when the controller is unreachable" do
-      start_supervised!({Registry, keys: :unique, name: BB.Process.registry_name(TestRobot)})
-      reject(&Robotis.write/5)
-
-      assert {:error, {:exit, _reason}} = Controller.disarm(disarm_opts())
-    end
-
-    test "returns :ok with the :hold action without asking for the servo list" do
+    test "returns :ok with the :hold action without touching the bus" do
       reject(&BB.Process.call/4)
-      reject(&Robotis.write/5)
+      reject(&Robotis.start_link/1)
 
       assert :ok = Controller.disarm(disarm_opts(disarm_action: :hold))
     end
+  end
 
-    test "returns an error when a torque-disable write is rejected" do
-      robotis_pid = spawn(fn -> :timer.sleep(:infinity) end)
+  describe "disarm/1 with the controller gone" do
+    @describetag :capture_log
 
-      stub_live_servo_ids([1, 2, 3])
+    test "disables torque on every registered servo over a connection of its own" do
+      robot = start_robot_without_controller(__MODULE__.TopologyFailed)
+      bus = start_fake_bus()
+      bus_ref = Process.monitor(bus)
 
-      stub(Robotis, :write, fn ^robotis_pid, id, :torque_enable, false, true ->
-        if id == 2, do: {:error, :timeout}, else: :ok
-      end)
+      expect_bus_opened(bus)
+      record_torque_writes(bus)
 
-      assert {:error, {:servo, 2, :torque_enable, :timeout}} =
-               Controller.disarm(disarm_opts(robotis: robotis_pid))
+      assert :ok = Controller.disarm(disarm_opts(robot: robot))
+
+      assert_receive {:bus_opened, bus_opts}
+      assert bus_opts[:uart_port] == @port
+      assert bus_opts[:baud] == 57_600
+      assert bus_opts[:control_table] == Robotis.ControlTable.XL330
+
+      assert_torque_disabled([1, 2, 3])
+      assert_receive {:DOWN, ^bus_ref, :process, ^bus, :shutdown}
     end
 
-    test "returns an error when the process is not alive" do
-      {dead_pid, ref} = spawn_monitor(fn -> :ok end)
-      assert_receive {:DOWN, ^ref, :process, ^dead_pid, _reason}
+    test "disables torque when the robot's registry has gone with it" do
+      bus = start_fake_bus()
 
-      stub_live_servo_ids([1])
+      expect_bus_opened(bus)
+      record_torque_writes(bus)
 
-      assert {:error, {:exit, _reason}} = Controller.disarm(disarm_opts(robotis: dead_pid))
+      assert :ok = Controller.disarm(disarm_opts(robot: __MODULE__.RootDown))
+
+      assert_torque_disabled([1, 2, 3])
+    end
+
+    test "disables torque when the controller doesn't answer in time" do
+      bus = start_fake_bus()
+
+      expect(BB.Process, :call, fn TestRobot, @controller_name, :disable_all_torque, timeout ->
+        exit({:timeout, {GenServer, :call, [@controller_name, :disable_all_torque, timeout]}})
+      end)
+
+      expect_bus_opened(bus)
+      record_torque_writes(bus)
+
+      assert :ok = Controller.disarm(disarm_opts())
+
+      assert_torque_disabled([1, 2, 3])
+    end
+
+    test "keeps going past a servo that doesn't acknowledge, and reports it" do
+      robot = start_robot_without_controller(__MODULE__.UnresponsiveServo)
+      bus = start_fake_bus()
+
+      expect_bus_opened(bus)
+      record_torque_writes(bus, [2])
+
+      assert {:error, %DisarmFailed{component_path: [@controller_name], failures: [failure]}} =
+               Controller.disarm(disarm_opts(robot: robot))
+
+      assert %BusError{bus: @port, address: 2, operation: :disable_torque, reason: :no_response} =
+               failure
+
+      assert_torque_disabled([1, 2, 3])
+    end
+
+    test "broadcasts torque off, but reports that it knows of no servos" do
+      robot = start_robot_without_controller(__MODULE__.NoServos)
+      bus = start_fake_bus()
+
+      expect_bus_opened(bus)
+      record_torque_writes(bus)
+
+      assert {:error, %DisarmFailed{reason: :no_servos_registered}} =
+               Controller.disarm(disarm_opts(robot: robot, servo_ids: []))
+
+      assert_receive {:torque_off, 0xFE, false}
+    end
+
+    test "retries a port its previous owner is still releasing" do
+      robot = start_robot_without_controller(__MODULE__.PortReleasing)
+      bus = start_fake_bus()
+
+      Robotis
+      |> expect(:start_link, fn _opts -> {:error, {{:badmatch, {:error, :eagain}}, []}} end)
+      |> expect(:start_link, fn _opts -> {:ok, bus} end)
+
+      record_torque_writes(bus)
+
+      assert :ok = Controller.disarm(disarm_opts(robot: robot))
+
+      assert_torque_disabled([1, 2, 3])
+    end
+
+    # The real `Robotis.start_link/1`: its `init/1` crashes on a port that won't
+    # open, and a link to whoever started it carries that crash with it.
+    test "reports a port that won't open, and survives the bus process crashing" do
+      robot = start_robot_without_controller(__MODULE__.PortMissing)
+      port = "/dev/bb_servo_robotis_test_no_such_port"
+      reject(&Robotis.write/5)
+
+      assert {:error, %Disconnected{device: ^port}} =
+               Controller.disarm(disarm_opts(robot: robot, port: port))
+    end
+  end
+
+  describe "terminate/2" do
+    test "stops the bus process so its serial port is released, without being taken down" do
+      {:ok, bus} = Agent.start_link(fn -> nil end)
+      bus_ref = Process.monitor(bus)
+
+      stub(Robotis, :start_link, fn _opts -> {:ok, bus} end)
+      stub(BB.Safety, :register, fn _module, _opts -> :ok end)
+      stub(BB, :subscribe, fn _robot, _path -> :ok end)
+
+      state = init_controller()
+
+      assert :ok = Controller.terminate(:boom, state)
+
+      # `:normal` would leave the UART process `Robotis` links to running, and
+      # holding the port's lock.
+      assert_receive {:DOWN, ^bus_ref, :process, ^bus, :shutdown}
     end
   end
 

@@ -194,7 +194,13 @@ defmodule BB.Servo.Robotis.Actuator do
   @doc """
   Safety disarm callback.
 
-  Returns :ok because torque management is handled by the controller.
+  Returns `:ok` without touching the bus. The servo shares its serial port with
+  every other servo on the bus, so the controller owns disarming all of them —
+  including after it has crashed. See the "Safety" section of
+  `BB.Servo.Robotis.Controller`.
+
+  It is still registered with `BB.Safety`, because `bb` refuses to arm a robot
+  while any running component's `disarm/1` is unregistered.
   """
   @impl BB.Actuator
   def disarm(_opts), do: :ok
@@ -202,6 +208,7 @@ defmodule BB.Servo.Robotis.Actuator do
   @impl BB.Actuator
   def init(opts) do
     with {:ok, state} <- build_state(opts),
+         :ok <- register_for_disarm(state),
          :ok <- await_controller(state),
          :ok <- disable_torque(state),
          {:ok, state} <- fetch_scales(state),
@@ -258,6 +265,10 @@ defmodule BB.Servo.Robotis.Actuator do
 
       {:ok, state}
     end
+  end
+
+  defp register_for_disarm(state) do
+    BB.Safety.register(__MODULE__, robot: state.bb.robot, path: state.bb.path)
   end
 
   defp validate_motor_profile(%{motor_lower: nil}, joint_name, _mode) do

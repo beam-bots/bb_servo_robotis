@@ -57,6 +57,28 @@ Bridge (GenServer) --reads/writes--> Controller --reads/writes--> Servo register
   `JointState` messages. Status polling runs on a counter within the same loop. Implements the
   `BB.Controller` behaviour, including its `disarm/1` safety callback.
 
+  `disarm/1` must work with the controller dead, because `BB.Safety` runs it after crashes and
+  topology failures. It asks the live controller first (`:disable_all_torque`, bounded at 2s);
+  if that call exits, times out, or the robot's registry has gone (which *raises*
+  `ArgumentError`, not exits), it opens the port itself from the registered opts — port, baud
+  rate, control table, servo IDs — and does the same writes: a broadcast torque-off, then an
+  acknowledged write per servo. `:ok` only if every registered servo acknowledged. The
+  controller re-registers with `BB.Safety` each time a servo registers, so `servo_ids` stays
+  whole; that relies on bb ≥ 0.36, where a registration replaces the previous one.
+
+  Two serial-port facts this depends on, both measured on a pty pair:
+
+  - `Circuits.UART` takes an exclusive `flock` on the port, so a stuck controller that still
+    holds it makes the fallback's open fail (`Disconnected`) rather than collide on the bus.
+    The lock goes with an OS process that exits a moment after its BEAM owner, so the fallback
+    retries the open for 250ms.
+  - `Circuits.UART` doesn't trap exits, so stopping `Robotis` with `:normal` leaves its UART
+    process alive and holding the lock. `terminate/2` unlinks and stops it with `:shutdown`.
+
+  `Robotis.start_link/1` links and crashes in `init/1` on a port that won't open, so the
+  fallback opens the bus from a spawned, exit-trapping helper the caller only monitors.
+  Without real hardware none of this is covered beyond the test doubles and a pty.
+
   Every write to `torque_enable` goes through the controller, so it caches each servo's torque
   state in the ETS row. That lets an actuator tell whether its goal will be acted on without a
   bus round trip. `{:resume_servo, id, goal}` is the ordered way back under power: the goal is
@@ -124,7 +146,7 @@ The library uses BB's:
 - `BB.Actuator` behaviour for actuator lifecycle
 - `BB.Bridge` behaviour for parameter bridge
 - `BB.Message` for typed message payloads
-- `BB.Safety` API to register the controller and report hardware errors
+- `BB.Safety` API to register the controller and actuators, and report hardware errors
 - `BB.publish`/`BB.subscribe` for hierarchical PubSub by path
 - `BB.Process.call` to communicate with sibling processes via the robot registry
 - ETS for low-latency command passing from actuators to controller

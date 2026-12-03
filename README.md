@@ -314,11 +314,24 @@ For a joint with limits `-90 degrees` to `+90 degrees`:
 
 ### Safety
 
-The controller implements the `BB.Controller` behaviour's `disarm/1` safety callback:
+The controller implements the `BB.Controller` behaviour's `disarm/1` safety
+callback, and is the bus's only safety registration — the actuators share its
+serial port and leave disarming to it:
 
 - **On arm** - Torque is enabled on all registered servos
-- **On disarm** - Torque is disabled (or held, if configured)
-- **On crash** - Torque is disabled without requiring GenServer state
+- **On disarm** - Torque is disabled (or held, if `disarm_action: :hold`)
+- **After a crash** - Torque is disabled even though the controller is gone:
+  `disarm/1` opens the serial port itself from the options it registered with
+  `BB.Safety`
+
+Disabling torque is a broadcast write, which reaches every servo on the bus,
+then an acknowledged write to each registered servo. `disarm/1` reports success
+only once every registered servo has acknowledged; otherwise the robot goes to
+`:error`, as it does when the port won't open or no servos have registered yet.
+A controller that is stuck rather than dead still holds the port, and
+`Circuits.UART`'s lock keeps the second connection out, so that is an error too
+rather than two writers on one bus. See `BB.Servo.Robotis.Controller` for the
+details and timeouts.
 
 Hardware errors detected during status polling are reported to the safety
 system and may trigger disarm depending on your safety configuration.
