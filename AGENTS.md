@@ -64,7 +64,8 @@ Bridge (GenServer) --reads/writes--> Controller --reads/writes--> Servo register
   rate, control table, servo IDs — and does the same writes: a broadcast torque-off, then an
   acknowledged write per servo. `:ok` only if every registered servo acknowledged. The
   controller re-registers with `BB.Safety` each time a servo registers, so `servo_ids` stays
-  whole; that relies on bb ≥ 0.36, where a registration replaces the previous one.
+  whole. That relies on bb ≥ 0.37, where a registration replaces the previous one under the
+  same path and survives the registering process dying.
 
   Two serial-port facts this depends on, both measured on a pty pair:
 
