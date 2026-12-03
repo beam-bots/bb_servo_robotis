@@ -11,6 +11,15 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.6.4](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.6.3...v0.6.4) (2026-12-03)
+
+
+
+
+### Bug Fixes:
+
+* disable torque in `disarm/1` even when the controller has died (#171) by James Harton
+
 ## [v0.6.3](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.6.2...v0.6.3) (2026-09-23)
 
 
