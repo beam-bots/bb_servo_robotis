@@ -240,10 +240,16 @@ The controller periodically reads status registers and publishes
 
 Hardware errors are also reported to the safety system.
 
-Subscribe to status updates:
+Each servo's status is published at the same path as its joint's position
+updates, with the joint name as its `frame_id`, so filter on `message_types` to
+pick one or the other. Subscribe to one servo's status, or to every servo's on
+the controller's bus:
 
 ```elixir
-BB.subscribe(MyRobot, [:sensor, :dynamixel, :servo_status])
+alias BB.Servo.Robotis.Message.ServoStatus
+
+BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder], message_types: [ServoStatus])
+BB.subscribe(MyRobot, [:sensor, :dynamixel], message_types: [ServoStatus])
 ```
 
 ### Parameter Bridge

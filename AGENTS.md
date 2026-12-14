@@ -138,7 +138,9 @@ Bridge (GenServer) --reads/writes--> Controller --reads/writes--> Servo register
   (runtime writable).
 
 - **ServoStatus** (`lib/bb/servo/robotis/message/servo_status.ex`) - Message struct for servo status
-  information (temperature, voltage, current, hardware errors).
+  information (temperature, voltage, current, hardware errors). The controller publishes each
+  servo's status at its joint's `JointState` path, `[:sensor, controller_name, joint_name]`, with
+  the joint name as `frame_id`; subscribers tell the two apart by `message_types`.
 
 ### BB Framework Integration
 

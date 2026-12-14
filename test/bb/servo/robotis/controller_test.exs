@@ -10,6 +10,7 @@ defmodule BB.Servo.Robotis.ControllerTest do
   alias BB.Error.Hardware.Disconnected
   alias BB.Error.Safety.DisarmFailed
   alias BB.Servo.Robotis.Controller
+  alias BB.Servo.Robotis.Message.ServoStatus
 
   @controller_name :test_dynamixel
   @port "/dev/ttyUSB0"
@@ -630,6 +631,54 @@ defmodule BB.Servo.Robotis.ControllerTest do
 
       [{1, _, _, _, present_pos, _, _, _, _, _, _}] = :ets.lookup(state.servo_table, 1)
       assert present_pos == 195.0
+    end
+  end
+
+  describe "status polling" do
+    setup do
+      test_pid = self()
+
+      stub_robotis_success()
+      stub(BB.Actuator, :to_joint_space, fn _robot, _path, msg -> msg end)
+
+      stub(BB, :publish, fn TestRobot, path, msg ->
+        send(test_pid, {:published, path, msg})
+        :ok
+      end)
+
+      state = init_controller(loop_interval_ms: 10, status_poll_interval_ms: 10)
+
+      {:reply, {:ok, _table}, state} =
+        Controller.handle_call(
+          {:register_servo, 3, [:base, :shoulder, :servo], 2},
+          self(),
+          state
+        )
+
+      {:ok, state: state}
+    end
+
+    defp stub_status_registers(registers) do
+      stub(Robotis, :fast_sync_read, fn _pid, [3], param ->
+        [{3, {:ok, Map.fetch!(registers, param)}}]
+      end)
+    end
+
+    test "publishes each servo's status at its joint's path, framed by the joint", %{
+      state: state
+    } do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.0,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      Controller.handle_info(:tick, state)
+
+      assert_receive {:published, [:sensor, @controller_name, :shoulder],
+                      %BB.Message{frame_id: :shoulder, payload: %ServoStatus{servo_id: 3}}}
     end
   end
 

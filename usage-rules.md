@@ -132,7 +132,8 @@ BB.Actuator.set_position(MyRobot.Robot, :servo, 0.5)  # re-applies torque itself
 
 - **Don't add a `sensor` for position feedback.** The controller publishes
   `JointState` under `[:sensor, <controller_name>, <joint>]`; there is no
-  `BB.Servo.Robotis.Sensor` module.
+  `BB.Servo.Robotis.Sensor` module. Each servo's `ServoStatus` shares that path,
+  so subscribe with `message_types:` to get one without the other.
 - **Don't assume it runs under simulation.** Both the controller and the bridge
   default to `simulation: :omit`, so neither starts in simulation. Set
   `simulation: :mock` (or `:start`) if you need them there.

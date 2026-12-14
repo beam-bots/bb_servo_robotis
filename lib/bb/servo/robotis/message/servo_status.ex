@@ -7,7 +7,15 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
   Status information for a Robotis/Dynamixel servo.
 
   Published periodically by the controller when status polling is enabled.
-  Subscribe to `[:sensor, :controller_name, :servo_status]` to receive updates.
+  Each servo's status is published at the same path as its joint's `JointState`,
+  `[:sensor, controller_name, joint_name]`, with the joint name as its `frame_id`.
+  Filter on `:message_types` to receive one and not the other:
+
+      # One servo
+      BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder], message_types: [ServoStatus])
+
+      # Every servo on the controller's bus
+      BB.subscribe(MyRobot, [:sensor, :dynamixel], message_types: [ServoStatus])
 
   ## Fields
 
@@ -31,7 +39,7 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
 
       alias BB.Servo.Robotis.Message.ServoStatus
 
-      {:ok, msg} = ServoStatus.new(:dynamixel,
+      {:ok, msg} = ServoStatus.new(:shoulder,
         servo_id: 1,
         temperature: 45.0,
         voltage: 12.1,

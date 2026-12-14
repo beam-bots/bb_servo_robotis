@@ -20,6 +20,12 @@ defmodule BB.Servo.Robotis.Controller do
   5. Updates the ETS table with current positions
   6. Publishes `JointState` messages for positions that exceed deadband
 
+  Each servo's `JointState` and, when status polling is enabled, its
+  `BB.Servo.Robotis.Message.ServoStatus` are both published at
+  `[:sensor, controller_name, joint_name]`, where `joint_name` is the joint the
+  servo's actuator belongs to. Tell them apart with `BB.subscribe/3`'s
+  `:message_types` option.
+
   ## Configuration
 
   The controller is typically defined in the robot DSL:
@@ -835,7 +841,17 @@ defmodule BB.Servo.Robotis.Controller do
   defp current_changed?(new, old), do: abs(new - old) >= @current_deadband
 
   defp publish_servo_status(state, servo_id, status) do
-    case ServoStatus.new(state.name,
+    case :ets.lookup(state.servo_table, servo_id) do
+      [{^servo_id, actuator_path, _, _, _, _, _, _, _, _, _}] ->
+        publish_servo_status(state, servo_id, joint_name_from_path(actuator_path), status)
+
+      [] ->
+        :ok
+    end
+  end
+
+  defp publish_servo_status(state, servo_id, joint_name, status) do
+    case ServoStatus.new(joint_name,
            servo_id: servo_id,
            temperature: status.temperature || 0.0,
            voltage: status.voltage || 0.0,
@@ -843,7 +859,7 @@ defmodule BB.Servo.Robotis.Controller do
            hardware_error: status.hardware_error
          ) do
       {:ok, msg} ->
-        BB.publish(state.bb.robot, [:sensor, state.name, :servo_status], msg)
+        BB.publish(state.bb.robot, [:sensor, state.name, joint_name], msg)
 
       {:error, reason} ->
         Logger.warning("Failed to create ServoStatus message: #{inspect(reason)}")
