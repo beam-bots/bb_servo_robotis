@@ -660,9 +660,12 @@ defmodule BB.Servo.Robotis.ControllerTest do
 
     defp stub_status_registers(registers) do
       stub(Robotis, :fast_sync_read, fn _pid, [3], param ->
-        [{3, {:ok, Map.fetch!(registers, param)}}]
+        [{3, register_result(Map.fetch!(registers, param))}]
       end)
     end
+
+    defp register_result({:error, _reason} = error), do: error
+    defp register_result(value), do: {:ok, value}
 
     test "publishes each servo's status at its joint's path, framed by the joint", %{
       state: state
@@ -728,6 +731,68 @@ defmodule BB.Servo.Robotis.ControllerTest do
 
       assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{} = status}}
       assert_in_delta status.temperature, 319.15, 1.0e-9
+    end
+
+    test "publishes nil for a reading that fails, alongside the readings that didn't", %{
+      state: state
+    } do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: {:error, :timeout},
+        present_input_voltage: 12.0,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      Controller.handle_info(:tick, state)
+
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{} = status}}
+      assert status.temperature == nil
+      assert status.voltage == 12.0
+      assert status.current == 0.5
+    end
+
+    test "publishes nil as soon as a good reading starts failing", %{state: state} do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.0,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      {:noreply, state} = Controller.handle_info(:tick, state)
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{}}}
+
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: {:error, :timeout},
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      Controller.handle_info(:tick, state)
+
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{} = status}}
+      assert status.voltage == nil
+    end
+
+    test "doesn't republish a reading that keeps failing", %{state: state} do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.0,
+        present_current: {:error, :timeout},
+        hardware_error_status: 0
+      })
+
+      {:noreply, state} = Controller.handle_info(:tick, state)
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{current: nil}}}
+
+      Controller.handle_info(:tick, state)
+
+      refute_received {:published, _path, %BB.Message{payload: %ServoStatus{}}}
     end
   end
 

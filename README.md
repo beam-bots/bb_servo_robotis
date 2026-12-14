@@ -238,6 +238,10 @@ The controller periodically reads status registers and publishes
 - `current` - Current draw in Amps
 - `hardware_error` - Hardware error flags (nil if no errors)
 
+A reading the controller failed to get is `nil`, never a stand-in such as `0.0`,
+so treat `nil` as unknown. A reading that starts failing, or recovers, is
+published straight away.
+
 Hardware errors are also reported to the safety system.
 
 Each servo's status is published at the same path as its joint's position

@@ -21,9 +21,9 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
 
   - `servo_id` - The servo ID (1-253)
   - `temperature` - Internal temperature in kelvin, the SI unit, as BB message
-    values always are. A servo reading 45 °C reports 318.15.
-  - `voltage` - Input voltage in Volts
-  - `current` - Present current draw in Amps
+    values always are. A servo reading 45 °C reports 318.15. `nil` when the read failed.
+  - `voltage` - Input voltage in Volts, `nil` when the read failed
+  - `current` - Present current draw in Amps, `nil` when the read failed
   - `hardware_error` - Hardware error flags (nil if no errors)
 
   ## Hardware Error Flags
@@ -60,9 +60,21 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
   use BB.Message,
     schema: [
       servo_id: [type: :pos_integer, required: true, doc: "Servo ID (1-253)"],
-      temperature: [type: :number, required: true, doc: "Temperature in kelvin"],
-      voltage: [type: :number, required: true, doc: "Input voltage in Volts"],
-      current: [type: :number, required: true, doc: "Current draw in Amps"],
+      temperature: [
+        type: {:or, [:number, {:literal, nil}]},
+        required: true,
+        doc: "Temperature in kelvin (nil when the read failed)"
+      ],
+      voltage: [
+        type: {:or, [:number, {:literal, nil}]},
+        required: true,
+        doc: "Input voltage in Volts (nil when the read failed)"
+      ],
+      current: [
+        type: {:or, [:number, {:literal, nil}]},
+        required: true,
+        doc: "Current draw in Amps (nil when the read failed)"
+      ],
       hardware_error: [
         type: {:or, [:non_neg_integer, {:literal, nil}]},
         default: nil,
@@ -72,9 +84,9 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
 
   @type t :: %__MODULE__{
           servo_id: pos_integer(),
-          temperature: number(),
-          voltage: number(),
-          current: number(),
+          temperature: number() | nil,
+          voltage: number() | nil,
+          current: number() | nil,
           hardware_error: non_neg_integer() | nil
         }
 end
