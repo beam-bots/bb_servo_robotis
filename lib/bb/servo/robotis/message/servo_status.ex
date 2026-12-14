@@ -24,7 +24,8 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
     values always are. A servo reading 45 °C reports 318.15. `nil` when the read failed.
   - `voltage` - Input voltage in Volts, `nil` when the read failed
   - `current` - Present current draw in Amps, `nil` when the read failed
-  - `hardware_error` - Hardware error flags (nil if no errors)
+  - `hardware_error` - Hardware error flags, 0 when there are none, `nil` when
+    the read failed
 
   ## Hardware Error Flags
 
@@ -78,7 +79,7 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
       hardware_error: [
         type: {:or, [:non_neg_integer, {:literal, nil}]},
         default: nil,
-        doc: "Hardware error flags (nil if no errors)"
+        doc: "Hardware error flags, 0 when there are none (nil if the read failed)"
       ]
     ]
 

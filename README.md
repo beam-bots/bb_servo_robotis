@@ -238,7 +238,7 @@ The controller periodically reads status registers and publishes
 - `temperature` - Internal temperature in kelvin
 - `voltage` - Input voltage in Volts
 - `current` - Current draw in Amps
-- `hardware_error` - Hardware error flags (nil if no errors)
+- `hardware_error` - Hardware error flags, 0 when there are none
 
 A reading the controller failed to get is `nil`, never a stand-in such as `0.0`,
 so treat `nil` as unknown. A reading that starts failing, or recovers, is
