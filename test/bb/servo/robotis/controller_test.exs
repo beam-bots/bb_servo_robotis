@@ -819,6 +819,31 @@ defmodule BB.Servo.Robotis.ControllerTest do
 
       refute_received {:published, _path, %BB.Message{payload: %ServoStatus{}}}
     end
+
+    test "republishes as soon as a failing reading recovers", %{state: state} do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.0,
+        present_current: {:error, :timeout},
+        hardware_error_status: 0
+      })
+
+      {:noreply, state} = Controller.handle_info(:tick, state)
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{current: nil}}}
+
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.0,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      Controller.handle_info(:tick, state)
+
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{current: 0.5}}}
+    end
   end
 
   describe "disarm/1 with the controller running" do
