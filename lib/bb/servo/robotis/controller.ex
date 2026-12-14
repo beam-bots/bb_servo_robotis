@@ -155,7 +155,6 @@ defmodule BB.Servo.Robotis.Controller do
 
   require Logger
 
-  alias BB.Diagnostic
   alias BB.Error.Hardware.BusError
   alias BB.Error.Hardware.Disconnected
   alias BB.Error.Hardware.Timeout
@@ -177,12 +176,6 @@ defmodule BB.Servo.Robotis.Controller do
   @idx_hardware_error 9
   @idx_pending_write 10
   @idx_torque_enabled 11
-
-  # Diagnostic thresholds
-  @temp_warning_threshold 55.0
-  @temp_error_threshold 70.0
-  @voltage_low_threshold 10.0
-  @voltage_high_threshold 14.0
 
   @broadcast_id 0xFE
 
@@ -618,7 +611,6 @@ defmodule BB.Servo.Robotis.Controller do
 
       {servo_id, {:error, reason}} ->
         Logger.warning("Failed to read position for servo #{servo_id}: #{inspect(reason)}")
-        emit_comm_error_diagnostic(state, servo_id, reason)
 
       other ->
         Logger.warning("Unexpected fast_sync_read result: #{inspect(other)}")
@@ -667,15 +659,6 @@ defmodule BB.Servo.Robotis.Controller do
 
   defp should_publish_position?(position_degrees, last, deadband) do
     position_exceeds_deadband?(position_degrees, last, deadband)
-  end
-
-  defp emit_comm_error_diagnostic(state, servo_id, reason) do
-    joint_name = get_joint_name(state, servo_id)
-    component = [state.bb.robot | state.bb.path] ++ [joint_name]
-
-    Diagnostic.error(component, "Communication error reading position",
-      values: %{servo_id: servo_id, reason: inspect(reason)}
-    )
   end
 
   defp position_exceeds_deadband?(position_degrees, last, deadband) do
@@ -791,7 +774,6 @@ defmodule BB.Servo.Robotis.Controller do
         if status_changed?(status, last) do
           publish_servo_status(state, servo_id, status)
           maybe_report_hardware_error(state, servo_id, status, last)
-          emit_status_diagnostics(state, servo_id, status, last)
           Map.put(acc, servo_id, status)
         else
           acc
@@ -868,8 +850,6 @@ defmodule BB.Servo.Robotis.Controller do
     end
   end
 
-  # --- Diagnostics ---
-
   defp get_joint_name(state, servo_id) do
     case :ets.lookup(state.servo_table, servo_id) do
       [{^servo_id, actuator_path, _, _, _, _, _, _, _, _, _}] ->
@@ -879,129 +859,6 @@ defmodule BB.Servo.Robotis.Controller do
         String.to_atom("servo_#{servo_id}")
     end
   end
-
-  defp emit_status_diagnostics(state, servo_id, status, last) do
-    emit_temperature_diagnostic(state, servo_id, status.temperature, last)
-    emit_voltage_diagnostic(state, servo_id, status.voltage, last)
-  end
-
-  defp emit_temperature_diagnostic(_state, _servo_id, nil, _last), do: :ok
-
-  defp emit_temperature_diagnostic(state, servo_id, temp, last) do
-    last_temp = if last, do: last.temperature, else: nil
-    temp_level = temp_diagnostic_level(temp, last_temp)
-    emit_temp_diagnostic_for_level(temp_level, state, servo_id, temp)
-  end
-
-  defp temp_diagnostic_level(temp, last_temp) do
-    crossed_error? = crossed_threshold?(temp, last_temp, @temp_error_threshold, :up)
-    crossed_warning? = crossed_threshold?(temp, last_temp, @temp_warning_threshold, :up)
-    recovered? = crossed_threshold?(temp, last_temp, @temp_warning_threshold, :down)
-
-    cond do
-      crossed_error? -> :error
-      crossed_warning? -> :warn
-      recovered? -> :ok
-      true -> nil
-    end
-  end
-
-  defp emit_temp_diagnostic_for_level(nil, _state, _servo_id, _temp), do: :ok
-
-  defp emit_temp_diagnostic_for_level(:error, state, servo_id, temp) do
-    joint_name = get_joint_name(state, servo_id)
-    component = [state.bb.robot | state.bb.path] ++ [joint_name]
-
-    Diagnostic.error(component, "Temperature critical",
-      values: %{temperature: temp, threshold: @temp_error_threshold, servo_id: servo_id}
-    )
-  end
-
-  defp emit_temp_diagnostic_for_level(:warn, state, servo_id, temp) do
-    joint_name = get_joint_name(state, servo_id)
-    component = [state.bb.robot | state.bb.path] ++ [joint_name]
-
-    Diagnostic.warn(component, "Temperature elevated",
-      values: %{temperature: temp, threshold: @temp_warning_threshold, servo_id: servo_id}
-    )
-  end
-
-  defp emit_temp_diagnostic_for_level(:ok, state, servo_id, temp) do
-    joint_name = get_joint_name(state, servo_id)
-    component = [state.bb.robot | state.bb.path] ++ [joint_name]
-
-    Diagnostic.ok(component, "Temperature normal",
-      values: %{temperature: temp, servo_id: servo_id}
-    )
-  end
-
-  defp emit_voltage_diagnostic(_state, _servo_id, nil, _last), do: :ok
-
-  defp emit_voltage_diagnostic(state, servo_id, voltage, last) do
-    last_voltage = if last, do: last.voltage, else: nil
-    voltage_level = voltage_diagnostic_level(voltage, last_voltage)
-    emit_voltage_diagnostic_for_level(voltage_level, state, servo_id, voltage)
-  end
-
-  defp voltage_diagnostic_level(voltage, last_voltage) do
-    crossed_low? = crossed_threshold?(voltage, last_voltage, @voltage_low_threshold, :down)
-    crossed_high? = crossed_threshold?(voltage, last_voltage, @voltage_high_threshold, :up)
-    recovered? = voltage_recovered?(voltage, last_voltage)
-
-    cond do
-      crossed_low? -> :warn_low
-      crossed_high? -> :warn_high
-      recovered? -> :ok
-      true -> nil
-    end
-  end
-
-  defp voltage_recovered?(_voltage, nil), do: false
-
-  defp voltage_recovered?(voltage, last_voltage) do
-    voltage_ok? = voltage >= @voltage_low_threshold and voltage <= @voltage_high_threshold
-
-    last_voltage_ok? =
-      last_voltage >= @voltage_low_threshold and last_voltage <= @voltage_high_threshold
-
-    voltage_ok? and not last_voltage_ok?
-  end
-
-  defp emit_voltage_diagnostic_for_level(nil, _state, _servo_id, _voltage), do: :ok
-
-  defp emit_voltage_diagnostic_for_level(:warn_low, state, servo_id, voltage) do
-    joint_name = get_joint_name(state, servo_id)
-    component = [state.bb.robot | state.bb.path] ++ [joint_name]
-
-    Diagnostic.warn(component, "Voltage low",
-      values: %{voltage: voltage, threshold: @voltage_low_threshold, servo_id: servo_id}
-    )
-  end
-
-  defp emit_voltage_diagnostic_for_level(:warn_high, state, servo_id, voltage) do
-    joint_name = get_joint_name(state, servo_id)
-    component = [state.bb.robot | state.bb.path] ++ [joint_name]
-
-    Diagnostic.warn(component, "Voltage high",
-      values: %{voltage: voltage, threshold: @voltage_high_threshold, servo_id: servo_id}
-    )
-  end
-
-  defp emit_voltage_diagnostic_for_level(:ok, state, servo_id, voltage) do
-    joint_name = get_joint_name(state, servo_id)
-    component = [state.bb.robot | state.bb.path] ++ [joint_name]
-
-    Diagnostic.ok(component, "Voltage normal", values: %{voltage: voltage, servo_id: servo_id})
-  end
-
-  defp crossed_threshold?(value, nil, threshold, :up), do: value >= threshold
-  defp crossed_threshold?(value, nil, threshold, :down), do: value < threshold
-
-  defp crossed_threshold?(value, last, threshold, :up),
-    do: value >= threshold and last < threshold
-
-  defp crossed_threshold?(value, last, threshold, :down),
-    do: value < threshold and last >= threshold
 
   defp maybe_report_hardware_error(_state, _servo_id, %{hardware_error: nil}, _last), do: :ok
   defp maybe_report_hardware_error(_state, _servo_id, %{hardware_error: 0}, _last), do: :ok
@@ -1025,12 +882,6 @@ defmodule BB.Servo.Robotis.Controller do
     alert = HardwareAlert.from_bits(servo_id, error)
 
     BB.Safety.report_error(state.bb.robot, path, alert)
-
-    component = [state.bb.robot | path]
-
-    Diagnostic.error(component, "Hardware error detected",
-      values: %{servo_id: servo_id, error_bits: error, alerts: alert.alerts}
-    )
   end
 
   @impl BB.Controller
