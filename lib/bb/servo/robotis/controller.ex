@@ -61,9 +61,10 @@ defmodule BB.Servo.Robotis.Controller do
        present_temperature, present_voltage, present_current, hardware_error,
        pending_write, torque_enabled}
 
-  The status fields hold what was last published in `ServoStatus`, in the same
-  SI units: `present_temperature` in kelvin, `present_voltage` in volts and
-  `present_current` in amps.
+  The status fields hold the latest status reading, in the same SI units as
+  `ServoStatus`: `present_temperature` in kelvin, `present_voltage` in volts and
+  `present_current` in amps. They are written on every poll, before deciding
+  whether the change is worth publishing, and are `nil` when a read failed.
 
   Actuators write `pending_write` — a `{param, raw_value}` pair, naming whichever
   goal register their operating mode acts on — via `:ets.update_element/3`. The

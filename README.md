@@ -225,7 +225,9 @@ No separate sensor is needed in the robot definition.
 Subscribe to position updates:
 
 ```elixir
-BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder])
+BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder],
+  message_types: [BB.Message.Sensor.JointState]
+)
 ```
 
 ### Status Monitoring
