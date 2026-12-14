@@ -733,6 +733,31 @@ defmodule BB.Servo.Robotis.ControllerTest do
       assert_in_delta status.temperature, 319.15, 1.0e-9
     end
 
+    test "doesn't republish a change smaller than every deadband", %{state: state} do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.0,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      {:noreply, state} = Controller.handle_info(:tick, state)
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{}}}
+
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45.5,
+        present_input_voltage: 12.05,
+        present_current: 0.505,
+        hardware_error_status: 0
+      })
+
+      Controller.handle_info(:tick, state)
+
+      refute_received {:published, _path, %BB.Message{payload: %ServoStatus{}}}
+    end
+
     test "publishes nil for a reading that fails, alongside the readings that didn't", %{
       state: state
     } do
