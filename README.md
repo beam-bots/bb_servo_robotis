@@ -225,7 +225,9 @@ No separate sensor is needed in the robot definition.
 Subscribe to position updates:
 
 ```elixir
-BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder])
+BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder],
+  message_types: [BB.Message.Sensor.JointState]
+)
 ```
 
 ### Status Monitoring
@@ -233,17 +235,27 @@ BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder])
 The controller periodically reads status registers and publishes
 `BB.Servo.Robotis.Message.ServoStatus` messages containing:
 
-- `temperature` - Internal temperature in Celsius
+- `temperature` - Internal temperature in kelvin
 - `voltage` - Input voltage in Volts
 - `current` - Current draw in Amps
-- `hardware_error` - Hardware error flags (nil if no errors)
+- `hardware_error` - Hardware error flags, 0 when there are none
+
+A reading the controller failed to get is `nil`, never a stand-in such as `0.0`,
+so treat `nil` as unknown. A reading that starts failing, or recovers, is
+published straight away.
 
 Hardware errors are also reported to the safety system.
 
-Subscribe to status updates:
+Each servo's status is published at the same path as its joint's position
+updates, with the joint name as its `frame_id`, so filter on `message_types` to
+pick one or the other. Subscribe to one servo's status, or to every servo's on
+the controller's bus:
 
 ```elixir
-BB.subscribe(MyRobot, [:sensor, :dynamixel, :servo_status])
+alias BB.Servo.Robotis.Message.ServoStatus
+
+BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder], message_types: [ServoStatus])
+BB.subscribe(MyRobot, [:sensor, :dynamixel], message_types: [ServoStatus])
 ```
 
 ### Parameter Bridge
