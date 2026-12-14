@@ -233,7 +233,7 @@ BB.subscribe(MyRobot, [:sensor, :dynamixel, :shoulder])
 The controller periodically reads status registers and publishes
 `BB.Servo.Robotis.Message.ServoStatus` messages containing:
 
-- `temperature` - Internal temperature in Celsius
+- `temperature` - Internal temperature in kelvin
 - `voltage` - Input voltage in Volts
 - `current` - Current draw in Amps
 - `hardware_error` - Hardware error flags (nil if no errors)

@@ -680,6 +680,55 @@ defmodule BB.Servo.Robotis.ControllerTest do
       assert_receive {:published, [:sensor, @controller_name, :shoulder],
                       %BB.Message{frame_id: :shoulder, payload: %ServoStatus{servo_id: 3}}}
     end
+
+    test "reports SI values, and keeps the same values in the servo table", %{state: state} do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.1,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      Controller.handle_info(:tick, state)
+
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{} = status}}
+      assert_in_delta status.temperature, 318.15, 1.0e-9
+      assert status.voltage == 12.1
+      assert status.current == 0.5
+
+      [{3, _, _, _, _, temperature, voltage, current, _, _, _}] =
+        :ets.lookup(state.servo_table, 3)
+
+      assert {temperature, voltage, current} ==
+               {status.temperature, status.voltage, status.current}
+    end
+
+    test "publishes again once the temperature moves by a kelvin", %{state: state} do
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 45,
+        present_input_voltage: 12.0,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      {:noreply, state} = Controller.handle_info(:tick, state)
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{}}}
+
+      stub_status_registers(%{
+        present_position: 180.0,
+        present_temperature: 46,
+        present_input_voltage: 12.0,
+        present_current: 0.5,
+        hardware_error_status: 0
+      })
+
+      Controller.handle_info(:tick, state)
+
+      assert_receive {:published, _path, %BB.Message{payload: %ServoStatus{} = status}}
+      assert_in_delta status.temperature, 319.15, 1.0e-9
+    end
   end
 
   describe "disarm/1 with the controller running" do

@@ -20,7 +20,8 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
   ## Fields
 
   - `servo_id` - The servo ID (1-253)
-  - `temperature` - Internal temperature in Celsius
+  - `temperature` - Internal temperature in kelvin, the SI unit, as BB message
+    values always are. A servo reading 45 °C reports 318.15.
   - `voltage` - Input voltage in Volts
   - `current` - Present current draw in Amps
   - `hardware_error` - Hardware error flags (nil if no errors)
@@ -41,7 +42,7 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
 
       {:ok, msg} = ServoStatus.new(:shoulder,
         servo_id: 1,
-        temperature: 45.0,
+        temperature: 318.15,
         voltage: 12.1,
         current: 0.5,
         hardware_error: nil
@@ -59,7 +60,7 @@ defmodule BB.Servo.Robotis.Message.ServoStatus do
   use BB.Message,
     schema: [
       servo_id: [type: :pos_integer, required: true, doc: "Servo ID (1-253)"],
-      temperature: [type: :number, required: true, doc: "Temperature in Celsius"],
+      temperature: [type: :number, required: true, doc: "Temperature in kelvin"],
       voltage: [type: :number, required: true, doc: "Input voltage in Volts"],
       current: [type: :number, required: true, doc: "Current draw in Amps"],
       hardware_error: [

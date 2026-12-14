@@ -61,6 +61,10 @@ defmodule BB.Servo.Robotis.Controller do
        present_temperature, present_voltage, present_current, hardware_error,
        pending_write, torque_enabled}
 
+  The status fields hold what was last published in `ServoStatus`, in the same
+  SI units: `present_temperature` in kelvin, `present_voltage` in volts and
+  `present_current` in amps.
+
   Actuators write `pending_write` — a `{param, raw_value}` pair, naming whichever
   goal register their operating mode acts on — via `:ets.update_element/3`. The
   controller writes and clears them each tick.
@@ -800,7 +804,7 @@ defmodule BB.Servo.Robotis.Controller do
 
   defp build_status(servo_id, temp_results, voltage_results, current_results, error_results) do
     %{
-      temperature: get_status_value(temp_results, servo_id),
+      temperature: temp_results |> get_status_value(servo_id) |> celsius_to_kelvin(),
       voltage: get_status_value(voltage_results, servo_id),
       current: get_status_value(current_results, servo_id),
       hardware_error: get_status_value(error_results, servo_id)
@@ -813,6 +817,9 @@ defmodule BB.Servo.Robotis.Controller do
       _ -> nil
     end
   end
+
+  defp celsius_to_kelvin(nil), do: nil
+  defp celsius_to_kelvin(celsius), do: celsius + 273.15
 
   # Deadbands for status values to avoid publishing on noise
   @temp_deadband 1.0
