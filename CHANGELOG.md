@@ -11,6 +11,15 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.7.0](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.6.5...v0.7.0) (2026-12-14)
+### Breaking Changes:
+
+* publish `ServoStatus` per servo, in kelvin, with `nil` for failed readings (#184) by James Harton
+
+* stop emitting `BB.Diagnostic` events (#183) by James Harton
+
+
+
 ## [v0.6.5](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.6.4...v0.6.5) (2026-12-09)
 
 
