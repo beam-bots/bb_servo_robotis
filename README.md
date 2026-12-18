@@ -158,24 +158,26 @@ The command is cast instead of called, for control paths that can't afford the
 round trip. It always returns `:ok` — don't write an error branch that can never
 run. To hear about a refusal, including a bus write the driver couldn't make,
 pass `reply_on_reject?: true` and a `command_id`, and the refusal arrives as a
-message:
+message. It comes later, once the actuator has handled the cast, so handle it in
+the calling process's own message loop rather than waiting for it in line:
 
 ```elixir
 BB.Actuator.set_position(MyRobot, :shoulder_servo, 0.5, delivery: :direct)
 
-ref = make_ref()
+# In a GenServer driving the joint:
+def handle_info(:tick, state) do
+  :ok =
+    BB.Actuator.set_position(MyRobot, :shoulder_servo, next_position(state),
+      delivery: :direct,
+      command_id: make_ref(),
+      reply_on_reject?: true
+    )
 
-:ok =
-  BB.Actuator.set_position(MyRobot, :shoulder_servo, 0.5,
-    delivery: :direct,
-    command_id: ref,
-    reply_on_reject?: true
-  )
+  {:noreply, state}
+end
 
-receive do
-  {:bb, :command_rejected, :shoulder_servo, ^ref, reason} -> handle_error(reason)
-after
-  0 -> :ok
+def handle_info({:bb, :command_rejected, :shoulder_servo, _command_id, reason}, state) do
+  {:noreply, handle_error(reason, state)}
 end
 ```
 
