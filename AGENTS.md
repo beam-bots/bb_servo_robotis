@@ -104,6 +104,15 @@ Bridge (GenServer) --reads/writes--> Controller --reads/writes--> Servo register
   torque where the joint is now resting; a no-op if it never went passive). Any command to a
   joint left passive by a `Stop` resumes on the way past, so callers needn't pair the two.
 
+  A bus write that fails while a command is being handled — `Stop`'s torque cut, or a resume
+  — is refused with `{:reply, {:error, reason}, state}` and the reason the bus gave, and the
+  actuator keeps running. bb hands that to a `:pubsub` caller as its return value and to a
+  `:direct` caller that set `reply_on_reject?`; a `:broadcast` one only gets the log. The
+  fast path, a goal for a servo already under power, only queues it in ETS, and the controller's
+  tick writes it without waiting for a status packet, so a failure there is never seen. A
+  `duration` expiry has no caller to refuse, so a failed write there still stops the actuator.
+  Covered end to end, under a real `BB.Actuator.Server`, by `actuator_refusal_test.exs`.
+
   It monitors the controller it registered with and stops when that controller goes down.
   The ETS table belongs to the controller, and the mode, scales and profile velocity it sets
   up at startup were written over a bus the replacement reopens from scratch — so recovery
@@ -171,8 +180,9 @@ Send commands using the `BB.Actuator` module:
 :ok = BB.Actuator.set_position(MyRobot, :servo, 0.5)
 :ok = BB.Actuator.set_position(MyRobot, [:base, :shoulder, :servo], 0.5)
 
-# Direct delivery (fire-and-forget, lower latency). Always returns `:ok` — a
-# refusal reaches the log and telemetry only.
+# Direct delivery (fire-and-forget, lower latency). Always returns `:ok`; pass
+# `reply_on_reject?: true` and a `command_id` to be sent
+# `{:bb, :command_rejected, :servo, command_id, reason}` on a refusal.
 BB.Actuator.set_position(MyRobot, :servo, 0.5, delivery: :direct)
 
 # Go passive — the joint can be backdriven by hand, and will sag under load

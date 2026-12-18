@@ -617,12 +617,13 @@ defmodule BB.Servo.Robotis.ActuatorTest do
       assert {:noreply, _state} = Actuator.handle_command(stop_command(mode: :decelerate), state)
     end
 
-    test "stops the actuator when the bus refuses", %{state: state} do
+    @tag :capture_log
+    test "refuses the command when the bus refuses", %{state: state} do
       expect(BB.Process, :call, fn _robot, _name, {:write, 1, :torque_enable, false} ->
         {:error, :timeout}
       end)
 
-      assert {:stop, :timeout, _state} = Actuator.handle_command(stop_command(), state)
+      assert {:reply, {:error, :timeout}, _state} = Actuator.handle_command(stop_command(), state)
     end
   end
 
@@ -661,7 +662,8 @@ defmodule BB.Servo.Robotis.ActuatorTest do
       assert_receive :resumed
     end
 
-    test "stops the actuator when the resume fails" do
+    @tag :capture_log
+    test "refuses the command when the resume fails" do
       %{state: state, servo_table: servo_table} = commanding_actuator()
       insert_servo_row(servo_table, torque_enabled: false)
 
@@ -669,7 +671,7 @@ defmodule BB.Servo.Robotis.ActuatorTest do
         {:error, :timeout}
       end)
 
-      assert {:stop, :timeout, _state} = Actuator.handle_command(hold_command(), state)
+      assert {:reply, {:error, :timeout}, _state} = Actuator.handle_command(hold_command(), state)
     end
   end
 
@@ -714,7 +716,8 @@ defmodule BB.Servo.Robotis.ActuatorTest do
       assert opts[:target_position] == 1.0
     end
 
-    test "stops the actuator without reporting motion when the resume fails", %{state: state} do
+    @tag :capture_log
+    test "refuses the command without reporting motion when the resume fails", %{state: state} do
       test_pid = self()
 
       expect(BB.Process, :call, fn _robot, _name, {:resume_servo, 1, _pending_write} ->
@@ -726,9 +729,11 @@ defmodule BB.Servo.Robotis.ActuatorTest do
         :ok
       end)
 
-      assert {:stop, :timeout, _state} = Actuator.handle_command(position_command(1.0), state)
+      assert {:reply, {:error, :timeout}, state} =
+               Actuator.handle_command(position_command(1.0), state)
 
       refute_received {:published, _}
+      assert state.current_motor_angle == 0.0
     end
   end
 
@@ -857,6 +862,20 @@ defmodule BB.Servo.Robotis.ActuatorTest do
 
       refute_received {:controller_call, {:write, 1, :torque_enable, false}}
       assert pending_write(servo_table) == {:goal_velocity, 21}
+    end
+
+    test "stops the actuator when the expiry's write fails, having nobody to refuse" do
+      %{state: state, servo_table: servo_table} = commanding_actuator(mode: :velocity)
+      insert_servo_row(servo_table)
+
+      {:noreply, state} = Actuator.handle_command(velocity_command(1.0, duration: 20), state)
+      assert_receive {:expire_command, _} = expiry, 200
+
+      stub(BB.Process, :call, fn _robot, _name, {:write, 1, :torque_enable, false} ->
+        {:error, :timeout}
+      end)
+
+      assert {:stop, :timeout, _state} = Actuator.handle_info(expiry, state)
     end
 
     test "no duration means no expiry" do

@@ -155,11 +155,28 @@ end
 ### Direct Delivery (for time-critical control)
 
 The command is cast instead of called, for control paths that can't afford the
-round trip. It always returns `:ok`, so a refusal reaches the log and telemetry
-only — don't write an error branch that can never run:
+round trip. It always returns `:ok` — don't write an error branch that can never
+run. To hear about a refusal, including a bus write the driver couldn't make,
+pass `reply_on_reject?: true` and a `command_id`, and the refusal arrives as a
+message:
 
 ```elixir
 BB.Actuator.set_position(MyRobot, :shoulder_servo, 0.5, delivery: :direct)
+
+ref = make_ref()
+
+:ok =
+  BB.Actuator.set_position(MyRobot, :shoulder_servo, 0.5,
+    delivery: :direct,
+    command_id: ref,
+    reply_on_reject?: true
+  )
+
+receive do
+  {:bb, :command_rejected, :shoulder_servo, ^ref, reason} -> handle_error(reason)
+after
+  0 -> :ok
+end
 ```
 
 ## Components
@@ -215,6 +232,11 @@ end
 - Registers with controller for position feedback
 - Publishes `BB.Message.Actuator.BeginMotion` after each command
 - Torque management is delegated to the controller
+- Refuses a command whose bus write fails — a `Stop`'s torque cut, or the
+  resume of a joint left passive — with the reason the bus gave, and keeps
+  running. A goal for a servo already under power is written on the
+  controller's next tick without waiting for an answer, so a failure there
+  isn't reported
 
 ### Position Feedback
 

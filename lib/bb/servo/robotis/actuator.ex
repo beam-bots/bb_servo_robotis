@@ -92,6 +92,16 @@ defmodule BB.Servo.Robotis.Actuator do
   power without driving (`:hold`) — the same choice the controller's
   `:disarm_action` makes for the whole bus.
 
+  A command whose bus write fails is refused with the reason the bus gave, and
+  the actuator carries on. That covers `Stop`'s torque cut and every resume from
+  passive, so a `:pubsub` caller gets `{:error, reason}` and a `:direct` caller
+  that set `reply_on_reject?` gets `{:bb, :command_rejected, ...}`. A
+  `:broadcast` command has nobody to refuse to, so its failure is only logged. A
+  `Position`, `Velocity` or `Effort` sent to a servo already under power only
+  queues its goal for the controller's next tick, which writes it without waiting
+  for an answer, so a failure there comes after the command was accepted and
+  isn't reported.
+
   Beware that a passive joint under load will move, and `Stop` does not wait for
   it to settle. `Hold` and `Position` both re-apply torque from the servo's own
   present position, so neither snaps back to a pre-`Stop` goal, but a joint that
@@ -181,6 +191,8 @@ defmodule BB.Servo.Robotis.Actuator do
   alias BB.Process, as: BBProcess
   alias BB.Robot.Units
   alias BB.Servo.Robotis.Model
+
+  require Logger
 
   @position_resolution 4096
   @position_center 2048
@@ -530,7 +542,9 @@ defmodule BB.Servo.Robotis.Actuator do
   # The pending goal goes first, so a resume can't act on a target the caller has
   # abandoned, and so it isn't written to a servo that is on its way to limp.
   #
-  # This is not the safety path: making hardware safe is `disarm/1`.
+  # A torque cut that fails is refused like any other write, so the caller isn't
+  # left believing the joint went passive. This is not the safety path: making
+  # hardware safe is `disarm/1`.
   def handle_command(%Message{payload: %Command.Stop{}}, state) do
     reply(cancel_expiry(state), stop_driving(state))
   end
@@ -581,13 +595,23 @@ defmodule BB.Servo.Robotis.Actuator do
   # happens when it runs out is the joint's business rather than the caller's, so
   # it comes from `:expiry_action` — the same choice `:disarm_action` makes for
   # the bus, one joint at a time.
+  #
+  # Nobody is waiting on an expiry, so a write that fails here has no caller to
+  # refuse. The actuator stops instead, and `init/1` starts the servo again from
+  # torque off.
   @impl BB.Actuator
   def handle_info({:expire_command, timer}, %{expiry_timer: timer} = state) do
     state = %{state | expiry_timer: nil}
 
-    case state.expiry_action do
-      :stop -> reply(state, stop_driving(state))
-      :hold -> apply_and_reply(state, hold_write(state))
+    result =
+      case state.expiry_action do
+        :stop -> stop_driving(state)
+        :hold -> apply_write(state, hold_write(state))
+      end
+
+    case result do
+      :ok -> {:noreply, state}
+      {:error, reason} -> {:stop, reason, state}
     end
   end
 
@@ -642,8 +666,8 @@ defmodule BB.Servo.Robotis.Actuator do
         publish_begin_motion(state, clamped_motor_angle, command_id)
         {:noreply, %{state | current_motor_angle: clamped_motor_angle}}
 
-      {:error, reason} ->
-        {:stop, reason, state}
+      {:error, _reason} = error ->
+        reply(state, error)
     end
   end
 
@@ -666,7 +690,18 @@ defmodule BB.Servo.Robotis.Actuator do
   defp apply_and_reply(state, pending_write), do: reply(state, apply_write(state, pending_write))
 
   defp reply(state, :ok), do: {:noreply, state}
-  defp reply(state, {:error, reason}), do: {:stop, reason, state}
+
+  # The refusal reaches a `:pubsub` caller, and a `:direct` one that asked for
+  # `reply_on_reject?`. A `:broadcast` command has nobody to refuse to, so the
+  # log is the only place its failure shows up.
+  defp reply(state, {:error, reason}) do
+    Logger.warning(
+      "Robotis actuator #{inspect(state.name)} could not command servo " <>
+        "#{state.servo_id}: #{inspect(reason)}"
+    )
+
+    {:reply, {:error, reason}, state}
+  end
 
   defp publish_begin_motion(state, target_motor_angle, command_id) do
     travel_distance = abs(state.current_motor_angle - target_motor_angle)
