@@ -113,7 +113,9 @@ Bridge (GenServer) --reads/writes--> Controller --reads/writes--> Servo register
   hands that to a `:pubsub` caller as its return value and to a `:direct` caller that set
   `reply_on_reject?`; a `:broadcast` one only gets the log. The fast path, a goal for a servo
   already under power, only queues it in ETS, and the controller's tick writes it without
-  waiting for a status packet, so a failure there is never seen. A `duration` expiry has no
+  waiting for a status packet, so a failure there is never seen. A refused command changes
+  nothing: a refused `Velocity` or `Effort` arms no expiry, and the expiry of whatever command
+  is still driving the servo stays armed. A `duration` expiry has no
   caller to refuse, so a failed write there still stops the actuator with the same `BusError`,
   and `init/1` brings the servo back up from torque off. Covered end to end, under a real
   `BB.Actuator.Server`, by `actuator_refusal_test.exs`.

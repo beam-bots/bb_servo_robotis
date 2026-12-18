@@ -878,16 +878,16 @@ defmodule BB.Servo.Robotis.ActuatorTest do
       %{state: state, servo_table: servo_table} = commanding_actuator(mode: :velocity)
       insert_servo_row(servo_table)
 
-      {:noreply, state} = Actuator.handle_command(velocity_command(1.0, duration: 20), state)
-      assert_receive {:expire_command, _} = expiry, 200
-
       error = bus_error(:disable_torque)
 
       stub(BB.Process, :call, fn _robot, _name, {:write, 1, :torque_enable, false} ->
         {:error, error}
       end)
 
-      assert {:stop, ^error, _state} = Actuator.handle_info(expiry, state)
+      timer = make_ref()
+
+      assert {:stop, ^error, _state} =
+               Actuator.handle_info({:expire_command, timer}, %{state | expiry_timer: timer})
     end
 
     test "stops the actuator when a :hold expiry can't resume a passive servo" do
@@ -906,6 +906,73 @@ defmodule BB.Servo.Robotis.ActuatorTest do
 
       assert {:stop, ^error, _state} =
                Actuator.handle_info({:expire_command, timer}, %{state | expiry_timer: timer})
+    end
+
+    @tag :capture_log
+    test "a refused velocity command leaves no expiry to act on it" do
+      %{state: state, servo_table: servo_table} =
+        commanding_actuator(mode: :velocity, expiry_action: :hold)
+
+      insert_servo_row(servo_table, torque_enabled: false)
+
+      error = bus_error(:resume_servo)
+      stub(BB.Process, :call, fn _robot, _name, {:resume_servo, 1, _write} -> {:error, error} end)
+
+      assert {:reply, {:error, ^error}, state} =
+               Actuator.handle_command(velocity_command(1.0, duration: 20), state)
+
+      assert state.expiry_timer == nil
+    end
+
+    @tag :capture_log
+    test "a refused effort command leaves no expiry to act on it" do
+      %{state: state, servo_table: servo_table} =
+        commanding_actuator(mode: :current, expiry_action: :hold, motor_effort_limit: 4.0)
+
+      insert_servo_row(servo_table, torque_enabled: false)
+
+      error = bus_error(:resume_servo)
+      stub(BB.Process, :call, fn _robot, _name, {:resume_servo, 1, _write} -> {:error, error} end)
+
+      assert {:reply, {:error, ^error}, state} =
+               Actuator.handle_command(effort_command(1.0, duration: 20), state)
+
+      assert state.expiry_timer == nil
+    end
+
+    @tag :capture_log
+    test "a refused command leaves the expiry of the command still in effect" do
+      %{state: state, servo_table: servo_table} = commanding_actuator(mode: :velocity)
+      insert_servo_row(servo_table, torque_enabled: false)
+
+      error = bus_error(:resume_servo)
+      stub(BB.Process, :call, fn _robot, _name, {:resume_servo, 1, _write} -> {:error, error} end)
+
+      timer = make_ref()
+
+      assert {:reply, {:error, ^error}, state} =
+               Actuator.handle_command(velocity_command(0.5, duration: 20), %{
+                 state
+                 | expiry_timer: timer
+               })
+
+      assert state.expiry_timer == timer
+    end
+
+    @tag :capture_log
+    test "a refused position command leaves the expiry of the command still in effect" do
+      %{state: state, servo_table: servo_table} = commanding_actuator()
+      insert_servo_row(servo_table, torque_enabled: false)
+
+      error = bus_error(:resume_servo)
+      stub(BB.Process, :call, fn _robot, _name, {:resume_servo, 1, _write} -> {:error, error} end)
+
+      timer = make_ref()
+
+      assert {:reply, {:error, ^error}, state} =
+               Actuator.handle_command(position_command(0.5), %{state | expiry_timer: timer})
+
+      assert state.expiry_timer == timer
     end
 
     test "no duration means no expiry" do

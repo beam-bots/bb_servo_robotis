@@ -534,7 +534,7 @@ defmodule BB.Servo.Robotis.Actuator do
 
   @impl BB.Actuator
   def handle_command(%Message{payload: %Command.Position{} = cmd}, state) do
-    do_set_position(cmd.position, cmd.command_id, cancel_expiry(state))
+    do_set_position(cmd.position, cmd.command_id, state)
   end
 
   # `Stop` means cease travelling and become passive — the counterpart to `Hold`,
@@ -550,7 +550,7 @@ defmodule BB.Servo.Robotis.Actuator do
   # left believing the joint went passive. This is not the safety path: making
   # hardware safe is `disarm/1`.
   def handle_command(%Message{payload: %Command.Stop{}}, state) do
-    reply(cancel_expiry(state), stop_driving(state))
+    reply(state, stop_driving(state), &cancel_expiry/1)
   end
 
   # A Dynamixel holds whatever it was last told whenever torque is on, so `Hold`
@@ -560,12 +560,15 @@ defmodule BB.Servo.Robotis.Actuator do
   # position to return to — holding is commanding a standstill, which a powered
   # servo resists being moved from.
   def handle_command(%Message{payload: %Command.Hold{}}, state) do
-    state = cancel_expiry(state)
-
     cond do
-      not torque_enabled?(state) -> reply(state, resume(state, hold_write(state)))
-      state.mode == :velocity -> apply_and_reply(state, {:goal_velocity, 0})
-      true -> {:noreply, state}
+      not torque_enabled?(state) ->
+        reply(state, resume(state, hold_write(state)), &cancel_expiry/1)
+
+      state.mode == :velocity ->
+        apply_and_reply(state, {:goal_velocity, 0}, &cancel_expiry/1)
+
+      true ->
+        {:noreply, cancel_expiry(state)}
     end
   end
 
@@ -575,9 +578,7 @@ defmodule BB.Servo.Robotis.Actuator do
       |> clamp(state.motor_profile.motor_velocity_limit)
       |> rad_per_sec_to_raw(state.scales.goal_velocity)
 
-    state
-    |> schedule_expiry(cmd.duration)
-    |> apply_and_reply({:goal_velocity, raw})
+    apply_and_reply(state, {:goal_velocity, raw}, &schedule_expiry(&1, cmd.duration))
   end
 
   # In `:current` mode this is the torque the servo aims for. In
@@ -590,9 +591,7 @@ defmodule BB.Servo.Robotis.Actuator do
       |> clamp(state.motor_profile.motor_effort_limit)
       |> newton_metres_to_raw(state)
 
-    state
-    |> schedule_expiry(cmd.duration)
-    |> apply_and_reply({:goal_current, raw})
+    apply_and_reply(state, {:goal_current, raw}, &schedule_expiry(&1, cmd.duration))
   end
 
   # `duration` on a velocity or effort command is how long to drive for. What
@@ -668,10 +667,10 @@ defmodule BB.Servo.Robotis.Actuator do
     case apply_write(state, {:goal_position, goal_position}) do
       :ok ->
         publish_begin_motion(state, clamped_motor_angle, command_id)
-        {:noreply, %{state | current_motor_angle: clamped_motor_angle}}
+        {:noreply, %{cancel_expiry(state) | current_motor_angle: clamped_motor_angle}}
 
       {:error, _reason} = error ->
-        reply(state, error)
+        reply(state, error, & &1)
     end
   end
 
@@ -691,14 +690,19 @@ defmodule BB.Servo.Robotis.Actuator do
     end
   end
 
-  defp apply_and_reply(state, pending_write), do: reply(state, apply_write(state, pending_write))
+  defp apply_and_reply(state, pending_write, accept),
+    do: reply(state, apply_write(state, pending_write), accept)
 
-  defp reply(state, :ok), do: {:noreply, state}
+  # A refused command never took effect, so whatever was driving the servo
+  # before it still is — and so is that command's expiry. `accept` is how a
+  # command changes the actuator's state, applied only once its write has gone
+  # through.
+  defp reply(state, :ok, accept), do: {:noreply, accept.(state)}
 
   # The refusal reaches a `:pubsub` caller, and a `:direct` one that asked for
   # `reply_on_reject?`. A `:broadcast` command has nobody to refuse to, so the
   # log is the only place its failure shows up.
-  defp reply(state, {:error, error}) do
+  defp reply(state, {:error, error}, _accept) do
     Logger.warning(
       "Robotis actuator #{inspect(state.name)} could not command servo " <>
         "#{state.servo_id}: #{Exception.message(error)}"
