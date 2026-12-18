@@ -105,13 +105,16 @@ Bridge (GenServer) --reads/writes--> Controller --reads/writes--> Servo register
   joint left passive by a `Stop` resumes on the way past, so callers needn't pair the two.
 
   A bus write that fails while a command is being handled — `Stop`'s torque cut, or a resume
-  — is refused with `{:reply, {:error, reason}, state}` and the reason the bus gave, and the
-  actuator keeps running. bb hands that to a `:pubsub` caller as its return value and to a
-  `:direct` caller that set `reply_on_reject?`; a `:broadcast` one only gets the log. The
-  fast path, a goal for a servo already under power, only queues it in ETS, and the controller's
-  tick writes it without waiting for a status packet, so a failure there is never seen. A
-  `duration` expiry has no caller to refuse, so a failed write there still stops the actuator.
-  Covered end to end, under a real `BB.Actuator.Server`, by `actuator_refusal_test.exs`.
+  — is refused with `{:reply, {:error, %BB.Error.Hardware.BusError{}}, state}`, and the
+  actuator keeps running. The error's `bus` is the controller's name, `address` the servo ID,
+  `operation` `:disable_torque` or `:resume_servo`, and `reason` the reason the bus gave. bb
+  hands that to a `:pubsub` caller as its return value and to a `:direct` caller that set
+  `reply_on_reject?`; a `:broadcast` one only gets the log. The fast path, a goal for a servo
+  already under power, only queues it in ETS, and the controller's tick writes it without
+  waiting for a status packet, so a failure there is never seen. A `duration` expiry has no
+  caller to refuse, so a failed write there still stops the actuator with the same `BusError`,
+  and `init/1` brings the servo back up from torque off. Covered end to end, under a real
+  `BB.Actuator.Server`, by `actuator_refusal_test.exs`.
 
   It monitors the controller it registered with and stops when that controller goes down.
   The ETS table belongs to the controller, and the mode, scales and profile velocity it sets

@@ -233,10 +233,12 @@ end
 - Publishes `BB.Message.Actuator.BeginMotion` after each command
 - Torque management is delegated to the controller
 - Refuses a command whose bus write fails — a `Stop`'s torque cut, or the
-  resume of a joint left passive — with the reason the bus gave, and keeps
-  running. A goal for a servo already under power is written on the
-  controller's next tick without waiting for an answer, so a failure there
-  isn't reported
+  resume of a joint left passive — with a `BB.Error.Hardware.BusError` carrying
+  the reason the bus gave, and keeps running. A goal for a servo already under
+  power is written on the controller's next tick without waiting for an answer,
+  so a failure there isn't reported
+- Stops, and is restarted by its supervisor, when a write fails as a
+  command's `duration` runs out, since there is no caller left to refuse
 
 ### Position Feedback
 

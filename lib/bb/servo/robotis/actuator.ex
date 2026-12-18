@@ -92,15 +92,22 @@ defmodule BB.Servo.Robotis.Actuator do
   power without driving (`:hold`) — the same choice the controller's
   `:disarm_action` makes for the whole bus.
 
-  A command whose bus write fails is refused with the reason the bus gave, and
-  the actuator carries on. That covers `Stop`'s torque cut and every resume from
-  passive, so a `:pubsub` caller gets `{:error, reason}` and a `:direct` caller
-  that set `reply_on_reject?` gets `{:bb, :command_rejected, ...}`. A
-  `:broadcast` command has nobody to refuse to, so its failure is only logged. A
-  `Position`, `Velocity` or `Effort` sent to a servo already under power only
-  queues its goal for the controller's next tick, which writes it without waiting
-  for an answer, so a failure there comes after the command was accepted and
-  isn't reported.
+  A command whose bus write fails is refused with a `BB.Error.Hardware.BusError`,
+  and the actuator carries on. Its `bus` is the controller's name, its `address`
+  the servo ID, its `operation` `:disable_torque` or `:resume_servo`, and its
+  `reason` the reason the bus gave. That covers `Stop`'s torque cut and every
+  resume from passive, so a `:pubsub` caller gets `{:error, %BusError{}}` and a
+  `:direct` caller that set `reply_on_reject?` gets
+  `{:bb, :command_rejected, ...}`. A `:broadcast` command has nobody to refuse
+  to, so its failure is only logged. A `Position`, `Velocity` or `Effort` sent to
+  a servo already under power only queues its goal for the controller's next
+  tick, which writes it without waiting for an answer, so a failure there comes
+  after the command was accepted and isn't reported.
+
+  A `duration` that runs out has no caller to refuse either, so a write that
+  fails there — the torque cut for `:stop`, or the resume for `:hold` on a
+  passive joint — stops the actuator with the same `BusError`. Its supervisor
+  restarts it, and `init/1` brings the servo back up from torque off.
 
   Beware that a passive joint under load will move, and `Stop` does not wait for
   it to settle. `Hold` and `Position` both re-apply torque from the servo's own
@@ -183,6 +190,7 @@ defmodule BB.Servo.Robotis.Actuator do
       ]
     ]
 
+  alias BB.Error.Hardware.BusError
   alias BB.Error.Hardware.Robotis.ControllerUnavailable, as: ControllerUnavailableError
   alias BB.Error.Invalid.JointConfig, as: JointConfigError
   alias BB.Error.Invalid.Robotis.ServoMode, as: ServoModeError
@@ -334,8 +342,17 @@ defmodule BB.Servo.Robotis.Actuator do
          ) do
       :ok -> :ok
       {:ok, _} -> :ok
-      {:error, _} = error -> error
+      {:error, reason} -> {:error, bus_error(state, :disable_torque, reason)}
     end
+  end
+
+  defp bus_error(state, operation, reason) do
+    %BusError{
+      bus: state.controller,
+      address: state.servo_id,
+      operation: operation,
+      reason: reason
+    }
   end
 
   # Goal registers count in model-specific units — 0.229 rev/min of velocity
@@ -694,13 +711,13 @@ defmodule BB.Servo.Robotis.Actuator do
   # The refusal reaches a `:pubsub` caller, and a `:direct` one that asked for
   # `reply_on_reject?`. A `:broadcast` command has nobody to refuse to, so the
   # log is the only place its failure shows up.
-  defp reply(state, {:error, reason}) do
+  defp reply(state, {:error, error}) do
     Logger.warning(
       "Robotis actuator #{inspect(state.name)} could not command servo " <>
-        "#{state.servo_id}: #{inspect(reason)}"
+        "#{state.servo_id}: #{Exception.message(error)}"
     )
 
-    {:reply, {:error, reason}, state}
+    {:reply, {:error, error}, state}
   end
 
   defp publish_begin_motion(state, target_motor_angle, command_id) do
@@ -721,11 +738,14 @@ defmodule BB.Servo.Robotis.Actuator do
   end
 
   defp resume(state, pending_write) do
-    BBProcess.call(
-      state.bb.robot,
-      state.controller,
-      {:resume_servo, state.servo_id, pending_write}
-    )
+    case BBProcess.call(
+           state.bb.robot,
+           state.controller,
+           {:resume_servo, state.servo_id, pending_write}
+         ) do
+      :ok -> :ok
+      {:error, reason} -> {:error, bus_error(state, :resume_servo, reason)}
+    end
   end
 
   defp torque_enabled?(state) do

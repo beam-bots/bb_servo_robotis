@@ -12,6 +12,8 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
 
   @moduletag :capture_log
 
+  alias BB.Error.Hardware.BusError
+
   # Answers the calls the actuator makes, keeping the servo's ETS row the way
   # the real controller does, and fails whichever request it has been told to.
   defmodule FakeController do
@@ -111,7 +113,14 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
     end
 
     test "is refused to a :pubsub caller", context do
-      assert {:error, :no_response} = BB.Actuator.stop(Robot, :servo, delivery: :pubsub)
+      assert {:error,
+              %BusError{
+                bus: :dynamixel,
+                address: 1,
+                operation: :disable_torque,
+                reason: :no_response
+              }} = BB.Actuator.stop(Robot, :servo, delivery: :pubsub)
+
       assert_still_running(context)
     end
 
@@ -125,7 +134,9 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
           reply_on_reject?: true
         )
 
-      assert_receive {:bb, :command_rejected, :servo, ^command_id, :no_response}
+      assert_receive {:bb, :command_rejected, :servo, ^command_id,
+                      %BusError{operation: :disable_torque, reason: :no_response}}
+
       assert_still_running(context)
     end
   end
@@ -134,14 +145,18 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
     test "refuses a Position", context do
       fail({:resume_servo, 1, {:goal_position, 2048}}, :no_response)
 
-      assert {:error, :no_response} = BB.Actuator.set_position(Robot, :servo, 0.0)
+      assert {:error, %BusError{operation: :resume_servo, reason: :no_response}} =
+               BB.Actuator.set_position(Robot, :servo, 0.0)
+
       assert_still_running(context)
     end
 
     test "refuses a Hold", context do
       fail({:resume_servo, 1, :present_position}, :no_response)
 
-      assert {:error, :no_response} = BB.Actuator.hold(Robot, :servo, delivery: :pubsub)
+      assert {:error, %BusError{operation: :resume_servo, reason: :no_response}} =
+               BB.Actuator.hold(Robot, :servo, delivery: :pubsub)
+
       assert_still_running(context)
     end
   end
