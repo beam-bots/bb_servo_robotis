@@ -501,7 +501,7 @@ defmodule BB.Servo.Robotis.Controller do
   def handle_call({:write, servo_id, :torque_enable, value}, _from, state) do
     result = Robotis.write(state.robotis, servo_id, :torque_enable, value, true)
     cache_torque_state(state, servo_id, value, result)
-    {:reply, result, state}
+    {:reply, bus_result(result, state, servo_id, torque_operation(value)), state}
   end
 
   def handle_call({:write, servo_id, param, value}, _from, state) do
@@ -512,7 +512,7 @@ defmodule BB.Servo.Robotis.Controller do
   def handle_call({:write_raw, servo_id, :torque_enable, value}, _from, state) do
     result = Robotis.write_raw(state.robotis, servo_id, :torque_enable, value, true)
     cache_torque_state(state, servo_id, value != 0, result)
-    {:reply, result, state}
+    {:reply, bus_result(result, state, servo_id, torque_operation(value != 0)), state}
   end
 
   def handle_call({:write_raw, servo_id, param, value}, _from, state) do
@@ -549,7 +549,8 @@ defmodule BB.Servo.Robotis.Controller do
   # back on; otherwise the servo lunges for a stale target from wherever it has
   # come to rest. `:present_position` means hold station at wherever that is.
   def handle_call({:resume_servo, servo_id, pending_write}, _from, state) do
-    {:reply, resume_servo(state, servo_id, pending_write), state}
+    result = resume_servo(state, servo_id, pending_write)
+    {:reply, bus_result(result, state, servo_id, :resume_servo), state}
   end
 
   # --- Handle info ---
@@ -697,12 +698,9 @@ defmodule BB.Servo.Robotis.Controller do
   # --- Torque ---
 
   defp resume_servo(state, servo_id, :present_position) do
-    case Robotis.read_raw(state.robotis, servo_id, :present_position) do
-      {:ok, present_position} ->
-        resume_servo(state, servo_id, {:goal_position, present_position})
-
-      {:error, reason} ->
-        {:error, reason}
+    with {:ok, present_position} <-
+           Robotis.read_raw(state.robotis, servo_id, :present_position) do
+      resume_servo(state, servo_id, {:goal_position, present_position})
     end
   end
 
@@ -726,6 +724,16 @@ defmodule BB.Servo.Robotis.Controller do
   # — `update_element/3` reports that with `false` rather than raising.
   defp cache_torque_state(state, servo_id, enabled?, :ok),
     do: :ets.update_element(state.servo_table, servo_id, [{@idx_torque_enabled, enabled?}])
+
+  defp torque_operation(true), do: :enable_torque
+  defp torque_operation(false), do: :disable_torque
+
+  defp bus_result(:ok, _state, _servo_id, _operation), do: :ok
+
+  defp bus_result({:error, reason}, state, servo_id, operation),
+    do:
+      {:error,
+       %BusError{bus: state.port, address: servo_id, operation: operation, reason: reason}}
 
   # --- Arming ---
 

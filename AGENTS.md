@@ -106,8 +106,10 @@ Bridge (GenServer) --reads/writes--> Controller --reads/writes--> Servo register
 
   A bus write that fails while a command is being handled — `Stop`'s torque cut, or a resume
   — is refused with `{:reply, {:error, %BB.Error.Hardware.BusError{}}, state}`, and the
-  actuator keeps running. The error's `bus` is the controller's name, `address` the servo ID,
-  `operation` `:disable_torque` or `:resume_servo`, and `reason` the reason the bus gave. bb
+  actuator keeps running. The controller builds the error in its torque-write and
+  `:resume_servo` handlers, so its `bus` is the serial port, as in `disarm/1`'s errors;
+  `address` is the servo ID, `operation` `:disable_torque` or `:resume_servo` (or
+  `:enable_torque` for a torque-on write), and `reason` the reason the bus gave. bb
   hands that to a `:pubsub` caller as its return value and to a `:direct` caller that set
   `reply_on_reject?`; a `:broadcast` one only gets the log. The fast path, a goal for a servo
   already under power, only queues it in ETS, and the controller's tick writes it without

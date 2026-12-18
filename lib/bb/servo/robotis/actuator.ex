@@ -93,7 +93,8 @@ defmodule BB.Servo.Robotis.Actuator do
   `:disarm_action` makes for the whole bus.
 
   A command whose bus write fails is refused with a `BB.Error.Hardware.BusError`,
-  and the actuator carries on. Its `bus` is the controller's name, its `address`
+  and the actuator carries on. The controller builds it, so its `bus` is the
+  controller's serial port, as in the errors its `disarm/1` reports; its `address` is
   the servo ID, its `operation` `:disable_torque` or `:resume_servo`, and its
   `reason` the reason the bus gave. That covers `Stop`'s torque cut and every
   resume from passive, so a `:pubsub` caller gets `{:error, %BusError{}}` and a
@@ -190,7 +191,6 @@ defmodule BB.Servo.Robotis.Actuator do
       ]
     ]
 
-  alias BB.Error.Hardware.BusError
   alias BB.Error.Hardware.Robotis.ControllerUnavailable, as: ControllerUnavailableError
   alias BB.Error.Invalid.JointConfig, as: JointConfigError
   alias BB.Error.Invalid.Robotis.ServoMode, as: ServoModeError
@@ -335,24 +335,11 @@ defmodule BB.Servo.Robotis.Actuator do
   defp validate_motor_profile(_profile, _joint_name, _mode), do: :ok
 
   defp disable_torque(state) do
-    case BBProcess.call(
-           state.bb.robot,
-           state.controller,
-           {:write, state.servo_id, :torque_enable, false}
-         ) do
-      :ok -> :ok
-      {:ok, _} -> :ok
-      {:error, reason} -> {:error, bus_error(state, :disable_torque, reason)}
-    end
-  end
-
-  defp bus_error(state, operation, reason) do
-    %BusError{
-      bus: state.controller,
-      address: state.servo_id,
-      operation: operation,
-      reason: reason
-    }
+    BBProcess.call(
+      state.bb.robot,
+      state.controller,
+      {:write, state.servo_id, :torque_enable, false}
+    )
   end
 
   # Goal registers count in model-specific units — 0.229 rev/min of velocity
@@ -738,14 +725,11 @@ defmodule BB.Servo.Robotis.Actuator do
   end
 
   defp resume(state, pending_write) do
-    case BBProcess.call(
-           state.bb.robot,
-           state.controller,
-           {:resume_servo, state.servo_id, pending_write}
-         ) do
-      :ok -> :ok
-      {:error, reason} -> {:error, bus_error(state, :resume_servo, reason)}
-    end
+    BBProcess.call(
+      state.bb.robot,
+      state.controller,
+      {:resume_servo, state.servo_id, pending_write}
+    )
   end
 
   defp torque_enabled?(state) do

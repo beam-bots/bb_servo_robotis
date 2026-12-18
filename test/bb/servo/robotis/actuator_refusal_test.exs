@@ -14,8 +14,11 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
 
   alias BB.Error.Hardware.BusError
 
+  @port "/dev/ttyUSB0"
+
   # Answers the calls the actuator makes, keeping the servo's ETS row the way
-  # the real controller does, and fails whichever request it has been told to.
+  # the real controller does, and fails whichever request it has been told to
+  # with the error it was given — the real controller builds the `BusError`.
   defmodule FakeController do
     @moduledoc false
     use BB.Controller, options_schema: []
@@ -96,8 +99,10 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
     %{actuator: actuator, monitor: Process.monitor(actuator)}
   end
 
-  defp fail(request, reason),
-    do: :ok = BB.Process.call(Robot, :dynamixel, {:fail, request, reason})
+  defp fail(request, operation) do
+    error = %BusError{bus: @port, address: 1, operation: operation, reason: :no_response}
+    :ok = BB.Process.call(Robot, :dynamixel, {:fail, request, error})
+  end
 
   # A synchronous call through the actuator proves it has finished with the
   # command, so an absent `:DOWN` means it didn't crash rather than not yet.
@@ -109,13 +114,13 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
   describe "a Stop whose torque cut fails" do
     setup do
       :ok = BB.Actuator.set_position(Robot, :servo, 0.0)
-      fail({:write, 1, :torque_enable, false}, :no_response)
+      fail({:write, 1, :torque_enable, false}, :disable_torque)
     end
 
     test "is refused to a :pubsub caller", context do
       assert {:error,
               %BusError{
-                bus: :dynamixel,
+                bus: @port,
                 address: 1,
                 operation: :disable_torque,
                 reason: :no_response
@@ -143,7 +148,7 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
 
   describe "a passive servo whose resume fails" do
     test "refuses a Position", context do
-      fail({:resume_servo, 1, {:goal_position, 2048}}, :no_response)
+      fail({:resume_servo, 1, {:goal_position, 2048}}, :resume_servo)
 
       assert {:error, %BusError{operation: :resume_servo, reason: :no_response}} =
                BB.Actuator.set_position(Robot, :servo, 0.0)
@@ -152,7 +157,7 @@ defmodule BB.Servo.Robotis.ActuatorRefusalTest do
     end
 
     test "refuses a Hold", context do
-      fail({:resume_servo, 1, :present_position}, :no_response)
+      fail({:resume_servo, 1, :present_position}, :resume_servo)
 
       assert {:error, %BusError{operation: :resume_servo, reason: :no_response}} =
                BB.Actuator.hold(Robot, :servo, delivery: :pubsub)
