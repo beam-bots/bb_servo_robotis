@@ -92,6 +92,24 @@ defmodule BB.Servo.Robotis.Actuator do
   power without driving (`:hold`) — the same choice the controller's
   `:disarm_action` makes for the whole bus.
 
+  A command whose bus write fails is refused with a `BB.Error.Hardware.BusError`,
+  and the actuator carries on. The controller builds it, so its `bus` is the
+  controller's serial port, as in the errors its `disarm/1` reports; its `address` is
+  the servo ID, its `operation` `:disable_torque` or `:resume_servo`, and its
+  `reason` the reason the bus gave. That covers `Stop`'s torque cut and every
+  resume from passive, so a `:pubsub` caller gets `{:error, %BusError{}}` and a
+  `:direct` caller that set `reply_on_reject?` gets
+  `{:bb, :command_rejected, ...}`. A `:broadcast` command has nobody to refuse
+  to, so its failure is only logged. A `Position`, `Velocity` or `Effort` sent to
+  a servo already under power only queues its goal for the controller's next
+  tick, which writes it without waiting for an answer, so a failure there comes
+  after the command was accepted and isn't reported.
+
+  A `duration` that runs out has no caller to refuse either, so a write that
+  fails there — the torque cut for `:stop`, or the resume for `:hold` on a
+  passive joint — stops the actuator with the same `BusError`. Its supervisor
+  restarts it, and `init/1` brings the servo back up from torque off.
+
   Beware that a passive joint under load will move, and `Stop` does not wait for
   it to settle. `Hold` and `Position` both re-apply torque from the servo's own
   present position, so neither snaps back to a pre-`Stop` goal, but a joint that
@@ -181,6 +199,8 @@ defmodule BB.Servo.Robotis.Actuator do
   alias BB.Process, as: BBProcess
   alias BB.Robot.Units
   alias BB.Servo.Robotis.Model
+
+  require Logger
 
   @position_resolution 4096
   @position_center 2048
@@ -315,15 +335,11 @@ defmodule BB.Servo.Robotis.Actuator do
   defp validate_motor_profile(_profile, _joint_name, _mode), do: :ok
 
   defp disable_torque(state) do
-    case BBProcess.call(
-           state.bb.robot,
-           state.controller,
-           {:write, state.servo_id, :torque_enable, false}
-         ) do
-      :ok -> :ok
-      {:ok, _} -> :ok
-      {:error, _} = error -> error
-    end
+    BBProcess.call(
+      state.bb.robot,
+      state.controller,
+      {:write, state.servo_id, :torque_enable, false}
+    )
   end
 
   # Goal registers count in model-specific units — 0.229 rev/min of velocity
@@ -518,7 +534,7 @@ defmodule BB.Servo.Robotis.Actuator do
 
   @impl BB.Actuator
   def handle_command(%Message{payload: %Command.Position{} = cmd}, state) do
-    do_set_position(cmd.position, cmd.command_id, cancel_expiry(state))
+    do_set_position(cmd.position, cmd.command_id, state)
   end
 
   # `Stop` means cease travelling and become passive — the counterpart to `Hold`,
@@ -530,9 +546,11 @@ defmodule BB.Servo.Robotis.Actuator do
   # The pending goal goes first, so a resume can't act on a target the caller has
   # abandoned, and so it isn't written to a servo that is on its way to limp.
   #
-  # This is not the safety path: making hardware safe is `disarm/1`.
+  # A torque cut that fails is refused like any other write, so the caller isn't
+  # left believing the joint went passive. This is not the safety path: making
+  # hardware safe is `disarm/1`.
   def handle_command(%Message{payload: %Command.Stop{}}, state) do
-    reply(cancel_expiry(state), stop_driving(state))
+    reply(state, stop_driving(state), &cancel_expiry/1)
   end
 
   # A Dynamixel holds whatever it was last told whenever torque is on, so `Hold`
@@ -542,12 +560,15 @@ defmodule BB.Servo.Robotis.Actuator do
   # position to return to — holding is commanding a standstill, which a powered
   # servo resists being moved from.
   def handle_command(%Message{payload: %Command.Hold{}}, state) do
-    state = cancel_expiry(state)
-
     cond do
-      not torque_enabled?(state) -> reply(state, resume(state, hold_write(state)))
-      state.mode == :velocity -> apply_and_reply(state, {:goal_velocity, 0})
-      true -> {:noreply, state}
+      not torque_enabled?(state) ->
+        reply(state, resume(state, hold_write(state)), &cancel_expiry/1)
+
+      state.mode == :velocity ->
+        apply_and_reply(state, {:goal_velocity, 0}, &cancel_expiry/1)
+
+      true ->
+        {:noreply, cancel_expiry(state)}
     end
   end
 
@@ -557,9 +578,7 @@ defmodule BB.Servo.Robotis.Actuator do
       |> clamp(state.motor_profile.motor_velocity_limit)
       |> rad_per_sec_to_raw(state.scales.goal_velocity)
 
-    state
-    |> schedule_expiry(cmd.duration)
-    |> apply_and_reply({:goal_velocity, raw})
+    apply_and_reply(state, {:goal_velocity, raw}, &schedule_expiry(&1, cmd.duration))
   end
 
   # In `:current` mode this is the torque the servo aims for. In
@@ -572,22 +591,30 @@ defmodule BB.Servo.Robotis.Actuator do
       |> clamp(state.motor_profile.motor_effort_limit)
       |> newton_metres_to_raw(state)
 
-    state
-    |> schedule_expiry(cmd.duration)
-    |> apply_and_reply({:goal_current, raw})
+    apply_and_reply(state, {:goal_current, raw}, &schedule_expiry(&1, cmd.duration))
   end
 
   # `duration` on a velocity or effort command is how long to drive for. What
   # happens when it runs out is the joint's business rather than the caller's, so
   # it comes from `:expiry_action` — the same choice `:disarm_action` makes for
   # the bus, one joint at a time.
+  #
+  # Nobody is waiting on an expiry, so a write that fails here has no caller to
+  # refuse. The actuator stops instead, and `init/1` starts the servo again from
+  # torque off.
   @impl BB.Actuator
   def handle_info({:expire_command, timer}, %{expiry_timer: timer} = state) do
     state = %{state | expiry_timer: nil}
 
-    case state.expiry_action do
-      :stop -> reply(state, stop_driving(state))
-      :hold -> apply_and_reply(state, hold_write(state))
+    result =
+      case state.expiry_action do
+        :stop -> stop_driving(state)
+        :hold -> apply_write(state, hold_write(state))
+      end
+
+    case result do
+      :ok -> {:noreply, state}
+      {:error, reason} -> {:stop, reason, state}
     end
   end
 
@@ -640,10 +667,10 @@ defmodule BB.Servo.Robotis.Actuator do
     case apply_write(state, {:goal_position, goal_position}) do
       :ok ->
         publish_begin_motion(state, clamped_motor_angle, command_id)
-        {:noreply, %{state | current_motor_angle: clamped_motor_angle}}
+        {:noreply, %{cancel_expiry(state) | current_motor_angle: clamped_motor_angle}}
 
-      {:error, reason} ->
-        {:stop, reason, state}
+      {:error, _reason} = error ->
+        reply(state, error, & &1)
     end
   end
 
@@ -663,10 +690,26 @@ defmodule BB.Servo.Robotis.Actuator do
     end
   end
 
-  defp apply_and_reply(state, pending_write), do: reply(state, apply_write(state, pending_write))
+  defp apply_and_reply(state, pending_write, accept),
+    do: reply(state, apply_write(state, pending_write), accept)
 
-  defp reply(state, :ok), do: {:noreply, state}
-  defp reply(state, {:error, reason}), do: {:stop, reason, state}
+  # A refused command never took effect, so whatever was driving the servo
+  # before it still is — and so is that command's expiry. `accept` is how a
+  # command changes the actuator's state, applied only once its write has gone
+  # through.
+  defp reply(state, :ok, accept), do: {:noreply, accept.(state)}
+
+  # The refusal reaches a `:pubsub` caller, and a `:direct` one that asked for
+  # `reply_on_reject?`. A `:broadcast` command has nobody to refuse to, so the
+  # log is the only place its failure shows up.
+  defp reply(state, {:error, error}, _accept) do
+    Logger.warning(
+      "Robotis actuator #{inspect(state.name)} could not command servo " <>
+        "#{state.servo_id}: #{Exception.message(error)}"
+    )
+
+    {:reply, {:error, error}, state}
+  end
 
   defp publish_begin_motion(state, target_motor_angle, command_id) do
     travel_distance = abs(state.current_motor_angle - target_motor_angle)
