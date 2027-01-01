@@ -493,18 +493,35 @@ defmodule BB.Servo.Robotis.ControllerTest do
     test "leaves torque off when the goal write is refused", %{state: state} do
       stub(Robotis, :write_raw, fn _pid, 1, :goal_position, _goal, true -> {:error, :timeout} end)
 
-      assert {:reply, {:error, :timeout}, _state} =
+      assert {:reply, {:error, error}, _state} =
                Controller.handle_call({:resume_servo, 1, {:goal_position, 2700}}, self(), state)
 
+      assert %BusError{bus: @port, address: 1, operation: :resume_servo, reason: :timeout} =
+               error
+
       assert torque_enabled(state, 1) == false
+    end
+
+    test "reports a refused torque-on as a resume that failed", %{state: state} do
+      stub(Robotis, :write_raw, fn _pid, 1, :goal_position, 2700, true -> :ok end)
+      stub(Robotis, :write, fn _pid, 1, :torque_enable, true, true -> {:error, :no_response} end)
+
+      assert {:reply, {:error, error}, _state} =
+               Controller.handle_call({:resume_servo, 1, {:goal_position, 2700}}, self(), state)
+
+      assert %BusError{bus: @port, address: 1, operation: :resume_servo, reason: :no_response} =
+               error
     end
 
     test "reports a failed present-position read", %{state: state} do
       stub(Robotis, :read_raw, fn _pid, 1, :present_position -> {:error, :timeout} end)
       reject(&Robotis.write_raw/5)
 
-      assert {:reply, {:error, :timeout}, _state} =
+      assert {:reply, {:error, error}, _state} =
                Controller.handle_call({:resume_servo, 1, :present_position}, self(), state)
+
+      assert %BusError{bus: @port, address: 1, operation: :resume_servo, reason: :timeout} =
+               error
     end
   end
 
@@ -548,10 +565,26 @@ defmodule BB.Servo.Robotis.ControllerTest do
     test "is left alone when the write is refused", %{state: state} do
       stub(Robotis, :write, fn _pid, 1, :torque_enable, _value, true -> {:error, :timeout} end)
 
-      assert {:reply, {:error, :timeout}, _state} =
+      assert {:reply, {:error, error}, _state} =
                Controller.handle_call({:write, 1, :torque_enable, true}, self(), state)
 
+      assert %BusError{bus: @port, address: 1, operation: :enable_torque, reason: :timeout} =
+               error
+
       assert torque_enabled(state, 1) == false
+    end
+
+    test "reports a refused torque cut as a bus error naming the port", %{state: state} do
+      :ets.update_element(state.servo_table, 1, [{11, true}])
+      stub(Robotis, :write_raw, fn _pid, 1, :torque_enable, 0, true -> {:error, :no_response} end)
+
+      assert {:reply, {:error, error}, _state} =
+               Controller.handle_call({:write_raw, 1, :torque_enable, 0}, self(), state)
+
+      assert %BusError{bus: @port, address: 1, operation: :disable_torque, reason: :no_response} =
+               error
+
+      assert torque_enabled(state, 1) == true
     end
 
     test "records torque on for every servo when the robot arms", %{state: state} do

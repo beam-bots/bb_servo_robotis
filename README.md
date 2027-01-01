@@ -54,7 +54,7 @@ end
 
 - U2D2 USB adapter or compatible serial interface
 - Dynamixel servos using Protocol 2.0
-- BB framework (`~> 0.25`)
+- BB framework (`~> 0.39`)
 
 ## Usage
 
@@ -155,11 +155,30 @@ end
 ### Direct Delivery (for time-critical control)
 
 The command is cast instead of called, for control paths that can't afford the
-round trip. It always returns `:ok`, so a refusal reaches the log and telemetry
-only — don't write an error branch that can never run:
+round trip. It always returns `:ok` — don't write an error branch that can never
+run. To hear about a refusal, including a bus write the driver couldn't make,
+pass `reply_on_reject?: true` and a `command_id`, and the refusal arrives as a
+message. It comes later, once the actuator has handled the cast, so handle it in
+the calling process's own message loop rather than waiting for it in line:
 
 ```elixir
 BB.Actuator.set_position(MyRobot, :shoulder_servo, 0.5, delivery: :direct)
+
+# In a GenServer driving the joint:
+def handle_info(:tick, state) do
+  :ok =
+    BB.Actuator.set_position(MyRobot, :shoulder_servo, next_position(state),
+      delivery: :direct,
+      command_id: make_ref(),
+      reply_on_reject?: true
+    )
+
+  {:noreply, state}
+end
+
+def handle_info({:bb, :command_rejected, :shoulder_servo, _command_id, reason}, state) do
+  {:noreply, handle_error(reason, state)}
+end
 ```
 
 ## Components
@@ -215,6 +234,13 @@ end
 - Registers with controller for position feedback
 - Publishes `BB.Message.Actuator.BeginMotion` after each command
 - Torque management is delegated to the controller
+- Refuses a command whose bus write fails — a `Stop`'s torque cut, or the
+  resume of a joint left passive — with a `BB.Error.Hardware.BusError` carrying
+  the reason the bus gave, and keeps running. A goal for a servo already under
+  power is written on the controller's next tick without waiting for an answer,
+  so a failure there isn't reported
+- Stops, and is restarted by its supervisor, when a write fails as a
+  command's `duration` runs out, since there is no caller left to refuse
 
 ### Position Feedback
 
